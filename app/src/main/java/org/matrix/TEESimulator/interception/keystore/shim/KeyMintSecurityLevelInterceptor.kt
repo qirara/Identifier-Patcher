@@ -39,8 +39,14 @@ class KeyMintSecurityLevelInterceptor(
                 logTransaction(txId, transactionNames[code]!!, callingUid, callingPid)
 
                 if (!shouldSkip) {
-                    rewriteGenerateKeyAttestationIds(txId, callingUid, data)
-                    return TransactionResult.OverrideData(data)
+                    return if (rewriteGenerateKeyAttestationIds(txId, callingUid, data)) {
+                        TransactionResult.OverrideData(data)
+                    } else {
+                        // Nothing eligible to rewrite (e.g. a plain, non-attestation key
+                        // generation). Forward the original request untouched so that
+                        // ordinary keystore usage for this app is never disturbed.
+                        TransactionResult.ContinueAndSkipPost
+                    }
                 } else {
                     val packages = ConfigurationManager.getPackagesForUid(callingUid).joinToString()
                     SystemLogger.debug(
@@ -132,8 +138,20 @@ class KeyMintSecurityLevelInterceptor(
         return TransactionResult.SkipTransaction
     }
 
-    private fun rewriteGenerateKeyAttestationIds(txId: Long, callingUid: Int, data: Parcel) {
-        runCatching {
+    /**
+     * Rewrites the `ATTESTATION_ID_*` parameters of a `generateKey` request to the configured
+     * hardware identifiers.
+     *
+     * @return `true` only when the parcel was actually modified, in which case [data] now holds the
+     *   rewritten request positioned at 0. Returns `false` to signal the caller that the original
+     *   request must be forwarded unchanged (nothing eligible to rewrite, or a parse failure).
+     */
+    private fun rewriteGenerateKeyAttestationIds(
+        txId: Long,
+        callingUid: Int,
+        data: Parcel,
+    ): Boolean {
+        return runCatching {
                 data.setDataPosition(0)
                 data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
 
@@ -148,14 +166,29 @@ class KeyMintSecurityLevelInterceptor(
                         "[TX_ID: $txId] Failed to parse generateKey parcel. Forwarding original payload."
                     )
                     data.setDataPosition(0)
-                    return
+                    return@runCatching false
                 }
 
-                val packageNames =
-                    ConfigurationManager.getPackagesForUid(callingUid)
-                        .joinToString()
+                // KeyMint only accepts ATTESTATION_ID_* tags together with an attestation
+                // challenge. Rewriting or injecting IDs into a plain key-generation request (no
+                // challenge) would corrupt that request and can break ordinary keystore usage for
+                // every targeted app — especially damaging under the wildcard '*' scope. Such
+                // requests, and requests made while no overrides are configured, are forwarded
+                // unchanged.
+                val hasChallenge = params.any { it.tag == Tag.ATTESTATION_CHALLENGE }
+                if (!hasChallenge || ConfigurationManager.getAttestationIdOverrides().isEmpty()) {
+                    data.setDataPosition(0)
+                    return@runCatching false
+                }
+
                 val (rewrittenParams, rewrittenCount, insertedCount) =
                     rewriteAttestationIdParams(params)
+
+                // No configured override matched this request; leave it untouched.
+                if (rewrittenCount == 0 && insertedCount == 0) {
+                    data.setDataPosition(0)
+                    return@runCatching false
+                }
 
                 data.setDataPosition(0)
                 data.writeInterfaceToken(IKeystoreSecurityLevel.DESCRIPTOR)
@@ -167,46 +200,59 @@ class KeyMintSecurityLevelInterceptor(
                 data.setDataSize(data.dataPosition())
                 data.setDataPosition(0)
 
+                val packageNames =
+                    ConfigurationManager.getPackagesForUid(callingUid).joinToString()
                 SystemLogger.info(
                     "[TX_ID: $txId] generateKey rewrite result alias=${keyDescriptor.alias}, packages=[$packageNames], rewritten=$rewrittenCount, inserted=$insertedCount, totalParams=${rewrittenParams.size}."
                 )
+                true
             }
-            .onFailure {
+            .getOrElse {
                 SystemLogger.error(
                     "[TX_ID: $txId] Failed to rewrite generateKey attestation IDs. Forwarding original payload.",
                     it,
                 )
                 data.setDataPosition(0)
+                false
             }
     }
 
     private fun rewriteAttestationIdParams(
         params: Array<KeyParameter>
     ): Triple<Array<KeyParameter>, Int, Int> {
-        val rewrittenParams = params.toMutableList()
         val overrides = ConfigurationManager.getAttestationIdOverrides()
         if (overrides.isEmpty()) return Triple(params, 0, 0)
 
-        val existingTags = mutableSetOf<Int>()
+        val existingTags = params.mapTo(mutableSetOf()) { it.tag }
+
+        // Only fill in missing identifiers when the request is already performing ID /
+        // device-property attestation (it already carries at least one ATTESTATION_ID_* tag).
+        // Injecting ID tags into a request that did not ask for them would turn a basic
+        // attestation into an ID attestation and can itself trigger CANNOT_ATTEST_IDS, so we
+        // never fabricate ID attestation here — we only correct the values the OS already sends.
+        val idAttestationActive = existingTags.any { it in ATTESTATION_ID_TAGS }
+
+        val rewrittenParams = params.toMutableList()
         var rewritten = 0
         var inserted = 0
 
         for (param in params) {
-            existingTags.add(param.tag)
             val replacement = overrides[param.tag] ?: continue
             param.value = KeyParameterValue.blob(replacement)
             rewritten += 1
         }
 
-        for ((tag, replacement) in overrides) {
-            if (existingTags.contains(tag)) continue
+        if (idAttestationActive) {
+            for ((tag, replacement) in overrides) {
+                if (existingTags.contains(tag)) continue
 
-            rewrittenParams +=
-                KeyParameter().apply {
-                    this.tag = tag
-                    this.value = KeyParameterValue.blob(replacement)
-                }
-            inserted += 1
+                rewrittenParams +=
+                    KeyParameter().apply {
+                        this.tag = tag
+                        this.value = KeyParameterValue.blob(replacement)
+                    }
+                inserted += 1
+            }
         }
 
         return Triple(rewrittenParams.toTypedArray(), rewritten, inserted)
@@ -238,6 +284,21 @@ class KeyMintSecurityLevelInterceptor(
             InterceptorUtils.getTransactCode(
                 IKeystoreSecurityLevel.Stub::class.java,
                 "createOperation",
+            )
+
+        // All KeyMint ATTESTATION_ID_* tags, used to detect whether a request is already
+        // performing ID / device-property attestation before filling in missing identifiers.
+        private val ATTESTATION_ID_TAGS =
+            setOf(
+                Tag.ATTESTATION_ID_BRAND,
+                Tag.ATTESTATION_ID_DEVICE,
+                Tag.ATTESTATION_ID_PRODUCT,
+                Tag.ATTESTATION_ID_SERIAL,
+                Tag.ATTESTATION_ID_IMEI,
+                Tag.ATTESTATION_ID_MEID,
+                Tag.ATTESTATION_ID_MANUFACTURER,
+                Tag.ATTESTATION_ID_MODEL,
+                Tag.ATTESTATION_ID_SECOND_IMEI,
             )
 
         private val transactionNames: Map<Int, String> by lazy {
