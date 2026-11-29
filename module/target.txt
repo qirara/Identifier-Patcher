@@ -10,8 +10,7 @@
 # Notes:
 # - One rule per line.
 # - Lines starting with '#' are comments.
-# - Optional mode suffix is still supported:
-#   '!' = GENERATE mode, '?' = PATCH mode, no suffix = AUTO mode.
+# - A legacy trailing '!' or '?' (old GENERATE/PATCH mode suffix) is accepted but ignored.
 # - Regex syntax is not supported in this file.
 
 com.android.vending

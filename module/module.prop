@@ -4,4 +4,3 @@ version=${REPLACEMEVER}
 versionCode=${REPLACEMEVERCODE}
 author=StevenWin818
 description=Modify hardware identifier in Hardware Key Attestation. Based on JingMatrix/TEESimulator.
-updateJson=https://raw.githubusercontent.com/JingMatrix/TEESimulator/main/module/update.json
