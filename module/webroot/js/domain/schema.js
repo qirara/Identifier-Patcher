@@ -85,8 +85,11 @@ export const FIELDS = [
     type: "select", options: ["hardware", "patch", "generation"], required: true, default: "hardware",
     re: MODE_RE,
     help:
-      "hardware: Zero-Keybox mode. Uses the device's real hardware TEE to generate and attest keys with custom ATTESTATION_ID_* parameters. " +
-      "patch: Keep hardware key and re-sign leaf with keybox. generation: Mint whole key in software TA.",
+      "hardware: zero keybox. The real TEE generates and attests every key; when an app asks for " +
+      "device-ID attestation, the ATTESTATION_ID_* values the system sends are replaced with the " +
+      "identity fields below (only ids the request already carries; a blank field leaves that id as " +
+      "sent). patch: keep the hardware key and re-sign its leaf with the keybox. generation: mint " +
+      "the whole key in the software TA.",
   },
   // --- patch & OS levels (folded away in the editor to keep it concise). Empty means
   //     "use the harvested value" — so these are optional, not required. ---

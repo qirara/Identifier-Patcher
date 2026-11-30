@@ -22,8 +22,8 @@ object ConfigStore {
     /** One profile as written by the WebUI, before resolution against the device. */
     data class ProfileConfig(
         val id: String,
-        val keybox: String, // relative to Const.DATA_DIR
-        val mode: String, // "patch" | "generation"
+        val keybox: String, // relative to Const.DATA_DIR; unused (may be blank) in hardware mode
+        val mode: String, // "hardware" | "patch" | "generation"
         val patchSystem: String,
         val patchVendor: String,
         val patchBoot: String,
@@ -89,13 +89,13 @@ object ConfigStore {
             if (mode != "hardware" && mode != "patch" && mode != "generation")
                 throw ConfigException("profile '$id' has invalid mode '$mode' (hardware | patch | generation)")
 
+            // Only patch and generation sign with a keybox. Hardware mode never reads one, so a
+            // keybox name left over in a hardware profile (say, from an earlier patch-mode pick in
+            // the WebUI) is ignored rather than allowed to reject the whole config, which would
+            // leave the module with nothing pushed at all.
             val keybox = p.optString("keybox", "").trim()
             if (mode != "hardware") {
                 if (keybox.isEmpty()) throw ConfigException("profile '$id' has no keybox")
-                val keyboxFile = File(Const.DATA_DIR, keybox)
-                if (!keyboxFile.isFile)
-                    throw ConfigException("profile '$id' keybox not found: ${keyboxFile.absolutePath}")
-            } else if (keybox.isNotEmpty()) {
                 val keyboxFile = File(Const.DATA_DIR, keybox)
                 if (!keyboxFile.isFile)
                     throw ConfigException("profile '$id' keybox not found: ${keyboxFile.absolutePath}")

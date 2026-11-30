@@ -111,7 +111,12 @@ object Resolver {
         val o = JSONObject()
         o.put("id", p.id)
 
-        val keyboxFile = if (p.keybox.isNotBlank()) File(Const.DATA_DIR, p.keybox) else null
+        // A hardware-mode profile builds no TA and signs nothing, so its keybox (if one is even
+        // named) is never shipped into keystore2: there is no reason to put private key material in
+        // that process for a profile that cannot use it.
+        val keyboxFile =
+            if (p.mode != "hardware" && p.keybox.isNotBlank()) File(Const.DATA_DIR, p.keybox)
+            else null
         if (keyboxFile != null && keyboxFile.isFile) {
             val keyboxBytes = keyboxFile.readBytes()
             o.put("keyboxB64", b64.encodeToString(keyboxBytes))

@@ -15,7 +15,11 @@ import org.json.JSONObject
  */
 object Updater {
 
-    private const val REPO = "JingMatrix/TEESimulator"
+    // This fork's own repository. It must never be upstream TEESimulator's: those canaries are a
+    // different module under the same module id (teesim) with no hardware mode, and flashing one
+    // from the WebUI would silently replace this build — a hardware-mode config.json is then
+    // rejected and nothing is patched any more.
+    private const val REPO = "qirara/Identifier-Patcher"
     private const val API = "https://api.github.com/repos/$REPO/releases?per_page=30"
 
     /** The installed module's versionCode (git commit count), read from its module.prop. */

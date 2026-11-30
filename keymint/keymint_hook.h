@@ -16,13 +16,23 @@ extern "C" {
 // through instead of looping back to us.
 void teesim_hook_set_forwarding(bool forwarding);
 
+// How the RKP gate should treat a caller uid, as the router's live profiles see it.
+enum {
+  TS_RKP_NOT_TARGET = 0,        // in no profile: never denied
+  TS_RKP_KEYBOX_TARGET = 1,     // a patch/generation profile: denied (unless the level is rkp-only)
+  TS_RKP_HARDWARE_TARGET = 2,   // a hardware-mode profile: never denied, the real KeyMint attests
+};
+
+// Implemented by the router (keymint_router.cpp); called by the hook's RKP gate.
+int teesim_rkp_target_kind(int32_t uid);
+
 // What the RKP gate decided for the request this thread is serving.
 //
 // keystore2 resolves the attest key on the app's own binder thread before calling generateKey, so
 // the router prints this on its generateKey line to say whether an attest key it is about to
 // forward got past the gate, and which way.
 typedef struct {
-  // "denied" | "allowed-not-target" | "allowed-rkp-only-level" | "none".
+  // "denied" | "allowed-not-target" | "allowed-hardware-mode" | "allowed-rkp-only-level" | "none".
   const char *verdict;
   int32_t uid;      // the uid the gate saw, or -1
   uint32_t rid;     // the request id the gate's own log line carried, or 0
