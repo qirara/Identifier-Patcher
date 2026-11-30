@@ -104,7 +104,7 @@ export function renderScope(host, state, actions) {
   clear(host);
 
   const {
-    profileName, apps = [], packages = null, claimedByOther = new Map(),
+    profileName, mode = "hardware", apps = [], packages = null, claimedByOther = new Map(),
     firstAppUid = 10000, search = "", filter = "recent", userFilter = null, sort = "freq",
     loading = false, error = null,
     // Defaulted so an older daemon (no /scope route) renders exactly the previous UI.
@@ -237,11 +237,19 @@ export function renderScope(host, state, actions) {
       return { add, cur };
     });
 
-  // ---- ops row: Select all / Clear / Invert (+ Clear usage in Recent) --
+  // ---- ops row: Select all / Clear / Invert (+ All apps (*) in hardware mode, Clear usage in Recent) --
   if (!loading && packages) {
     const selectedCount = apps.length;
     const ops = el("div", { class: "scope-ops" }, [
       el("div", { class: "scope-ops-btns" }, [
+        mode === "hardware" && !claimedByOther.has("*")
+          ? el("button", {
+              type: "button",
+              class: "linklike",
+              text: appsSet.has("*") ? "Disable all apps (*)" : "All apps (*)",
+              onclick: () => actions.onToggleApp("*"),
+            })
+          : null,
         el("button", { type: "button", class: "linklike", text: "Select all", onclick: () => actions.onSelectAllVisible(visibleEntries) }),
         el("button", { type: "button", class: "linklike", text: "Clear", onclick: () => actions.onClearVisible(visibleEntries) }),
         el("button", { type: "button", class: "linklike", text: "Invert", onclick: () => actions.onInvertVisible(visibleEntries) }),
@@ -271,10 +279,11 @@ export function renderScope(host, state, actions) {
   }
 
   // ---- pinned "In scope" section: selected entries with no visible row -
-  // A selected package that is not installed, or a raw uid: token whose uid is not in the live
-  // list, has no row below to show it checked — so pin it at the top, always visible, flagged,
-  // with a remove ✕. (Installed selections just show checked in the list.)
+  // A selected package that is not installed, a raw uid: token whose uid is not in the live
+  // list, or the hardware-mode "*" catch-all has no row below to show it checked — so pin it
+  // at the top, always visible, with a remove ✕.
   const orphans = apps.filter((entry) => {
+    if (entry === "*") return true;
     if (UID_RE.test(entry)) return !installedUids.has(Number(entry.slice(4)));
     return !installedEntries.has(entry);
   });
@@ -282,20 +291,23 @@ export function renderScope(host, state, actions) {
     body.appendChild(el("div", { class: "scope-pinned" }, [
       el("div", { class: "scope-section-title", text: "In scope" }),
       el("div", { class: "applist" }, orphans.map((entry) => {
-        const isUid = UID_RE.test(entry);
+        const isWildcard = entry === "*";
+        const isUid = !isWildcard && UID_RE.test(entry);
         const { pkg, userId } = splitEntry(entry);
         // "Not installed" is a per-user answer: the app may well be on the device, just not in the
         // user this entry names, and saying so is the difference between a typo and a stale target.
         const where = userId ? " for " + userOf({ userId }, users).name : "";
         return el("span", {
-          class: "chip removable scope-chip" + (isUid ? " advanced" : " warn"),
-          title: isUid
-            ? "Advanced: targets caller uid " + entry.slice(4)
-            : pkg + " is not installed" + (where || " on this device"),
+          class: "chip removable scope-chip" + ((isWildcard || isUid) ? " advanced" : " warn"),
+          title: isWildcard
+            ? "Catch-all (hardware mode): matches every caller not claimed by another profile"
+            : isUid
+              ? "Advanced: targets caller uid " + entry.slice(4)
+              : pkg + " is not installed" + (where || " on this device"),
         }, [
           isUid ? el("span", { class: "chip-avatar-uid", "aria-hidden": "true", text: "#" }) : null,
-          el("span", { class: "chip-text" + (isUid ? " mono" : ""), text: entry }),
-          el("span", { class: "chip-sub", text: isUid ? "advanced uid" : "not installed" + where }),
+          el("span", { class: "chip-text" + (isUid ? " mono" : ""), text: isWildcard ? "All apps (*)" : entry }),
+          el("span", { class: "chip-sub", text: isWildcard ? "hardware catch-all" : isUid ? "advanced uid" : "not installed" + where }),
           el("button", { type: "button", class: "chip-x", "aria-label": "Remove " + entry, text: "✕", onclick: () => actions.onToggleApp(entry) }),
         ]);
       })),

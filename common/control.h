@@ -47,7 +47,7 @@ typedef struct {
   const char *id;
   const uint8_t *keybox;
   size_t keybox_len;
-  const char *mode;  // "patch" | "generation"; NULL defaults to generation
+  const char *mode;  // "hardware" | "patch" | "generation"; NULL defaults to generation
   int32_t security_level;  // 0 Software, 1 TEE, 2 StrongBox
   uint32_t os_version;
   uint32_t os_patchlevel;
@@ -68,6 +68,8 @@ typedef struct {
   // keystore1 rebuilds an attestation application id from it, since downstream of that hook the
   // caller's own is already gone. NULL means "no names known".
   const char *const *uid_packages;
+  // True when a hardware-mode profile targets all callers not claimed by another profile ("*").
+  bool wildcard;
 } TsProfile;
 
 // --- staging API, implemented by each router ---------------------------------

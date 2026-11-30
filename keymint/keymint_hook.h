@@ -20,7 +20,7 @@ void teesim_hook_set_forwarding(bool forwarding);
 enum {
   TS_RKP_NOT_TARGET = 0,        // in no profile: never denied
   TS_RKP_KEYBOX_TARGET = 1,     // a patch/generation profile: denied (unless the level is rkp-only)
-  TS_RKP_HARDWARE_TARGET = 2,   // a hardware-mode profile: never denied, the real KeyMint attests
+  TS_RKP_HARDWARE_TARGET = 2,   // a hardware-mode profile (or its "*" catch-all): never denied
 };
 
 // Implemented by the router (keymint_router.cpp); called by the hook's RKP gate.

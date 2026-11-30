@@ -51,8 +51,27 @@ function foldSummary(group, fields, profile, hasErrors) {
 // A cue under a level / identity field: what an empty value resolves to — the harvested value,
 // meaning the raw capture OR the value fabricated at harvest (e.g. a serial/imei/meid read from the
 // OS because the leaf never carries it) — or, when neither exists, that the tag will be omitted. A
-// `system_property` value gets its own cue. Mirrors the keybox "(missing)" cue.
-function resolveHint(d, value, resolved) {
+// `system_property` value gets its own cue. In hardware mode, blank identity fields leave the
+// system-provided value untouched and patch/OS levels are supplied by the real TEE.
+function resolveHint(d, value, resolved, mode) {
+  if (mode === "hardware") {
+    if (d.group === "levels") {
+      return el("div", {
+        class: "field-help resolve-hint",
+        text: "not used in hardware mode (real TEE supplies OS/patch levels)",
+      });
+    }
+    if (d.group === "identity") {
+      const v = value == null ? "" : String(value).trim();
+      if (v === "") {
+        return el("div", {
+          class: "field-help resolve-hint",
+          text: "unchanged — hardware mode keeps the system value",
+        });
+      }
+      return null;
+    }
+  }
   if (!Object.prototype.hasOwnProperty.call(resolved, d.key)) return null;
   const v = value == null ? "" : String(value).trim();
   if (v === "") {
@@ -102,14 +121,23 @@ export function renderProfileList(mount, state, actions) {
   const list = el("div", { class: "list" });
   for (const name of names) {
     const profile = config.profiles[name];
+    const mode = getPath(profile, ["mode"]) || "hardware";
     const apps = getPath(profile, ["apps"]);
     const appCount = Array.isArray(apps) ? apps.length : 0;
+    const hasWildcard = Array.isArray(apps) && apps.includes("*");
+    const explicitCount = hasWildcard ? appCount - 1 : appCount;
+    const appChipText = hasWildcard
+      ? (explicitCount ? "All apps (*) + " + explicitCount : "All apps (*)")
+      : appCount + (appCount === 1 ? " app" : " apps");
     // The "N apps" chip counts apps[] only, which under-reports an auto-including profile; the
     // auto chip is the rest of the truth, and this is the resting screen where that lie was loudest.
     const autoN = autoCounts.get(name) || 0;
     const chips = el("span", { class: "chips" }, [
-      el("span", { class: "chip", text: getPath(profile, ["keybox"]) || "no keybox" }),
-      el("span", { class: "chip", text: appCount + (appCount === 1 ? " app" : " apps") }),
+      mode === "hardware"
+        ? el("span", { class: "chip", text: "hardware" })
+        : el("span", { class: "chip", text: getPath(profile, ["keybox"]) || "no keybox" }),
+      mode !== "hardware" ? el("span", { class: "chip", text: mode }) : null,
+      el("span", { class: "chip", text: appChipText }),
       autoN ? el("span", { class: "chip", text: autoN + " auto" }) : null,
       errorCount.get(name) ? el("span", { class: "chip warn", text: errorCount.get(name) + " to fix" }) : null,
     ]);
@@ -144,6 +172,7 @@ export function renderProfileEditor(host, state, actions) {
   const { config, name, errors = [], keyboxFiles = [], openGroups = {}, resolved = {}, scopeMeta = null, autoTakenBy = null, autoCount = 0 } = state;
   const profile = config.profiles[name];
   if (!profile) { actions.onClose(); return; }
+  const mode = getPath(profile, ["mode"]) || "hardware";
 
   const byField = new Map();
   for (const e of errors) {
@@ -184,19 +213,20 @@ export function renderProfileEditor(host, state, actions) {
   for (const m of errFor("__name")) renameField.appendChild(el("div", { class: "err", text: m }));
   body.appendChild(renameField);
 
-  // One line for the whole editor: an empty patch / OS / identity field falls back to the
-  // value harvested from this device, shown on the System screen.
-  body.appendChild(el("p", { class: "field-help editor-note" }, [
-    "Leave a patch, OS, or identity field empty to use the value ",
-    el("button", { type: "button", class: "linklike", onclick: () => actions.gotoSystem() }, "harvested from this device"),
-    ".",
-  ]));
+  // One line for the whole editor: explain blank-field behavior for the active mode.
+  body.appendChild(mode === "hardware"
+    ? el("p", { class: "field-help editor-note", text: "Hardware mode rewrites matching ATTESTATION_ID_* tags before calling the real TEE/StrongBox. Blank identity fields stay untouched." })
+    : el("p", { class: "field-help editor-note" }, [
+        "Leave a patch, OS, or identity field empty to use the value ",
+        el("button", { type: "button", class: "linklike", onclick: () => actions.gotoSystem() }, "harvested from this device"),
+        ".",
+      ]));
 
   // The attestation + apps groups render as open fieldsets; identity collapses.
   const makeField = (d) => {
     const value = getPath(profile, d.path);
     const ctx = {
-      id: fieldId(name, d.key), keyboxFiles,
+      id: fieldId(name, d.key), keyboxFiles, mode,
       addApp: (pkg) => actions.onAddApp(name, pkg),
       removeApp: (pkg) => actions.onRemoveApp(name, pkg),
       // The scope widget only shows the current picks and a button that opens the picker;
@@ -217,7 +247,7 @@ export function renderProfileEditor(host, state, actions) {
     };
     const onChange = (path, v) => actions.onFieldChange(name, path, v);
     const fieldEl = renderField(d, value, onChange, ctx);
-    const hint = resolveHint(d, value, resolved);
+    const hint = resolveHint(d, value, resolved, mode);
     if (hint) fieldEl.appendChild(hint);
     for (const m of errFor(d.key)) fieldEl.appendChild(el("div", { class: "err", text: m }));
     return fieldEl;
@@ -230,7 +260,10 @@ export function renderProfileEditor(host, state, actions) {
     if (group.fold) {
       const groupErrors = groupFields.some((f) => errFor(f.key).length);
       const foldBody = [];
-      if (group.note) foldBody.push(el("p", { class: "field-help", text: group.note }));
+      const note = (group.id === "identity" && mode === "hardware")
+        ? "Replaces matching ATTESTATION_ID_* tags sent to real hardware TEE/StrongBox. Leave a field empty to keep the system value."
+        : group.note;
+      if (note) foldBody.push(el("p", { class: "field-help", text: note }));
       foldBody.push(...groupFields.map(makeField));
       body.appendChild(disclosure(foldSummary(group, groupFields, profile, groupErrors), foldBody, {
         open: !!openGroups[group.id] || groupErrors,

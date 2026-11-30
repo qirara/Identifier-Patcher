@@ -233,7 +233,11 @@ struct Parser {
 
         out.int_exact_ = false;
         out.dbl_ = std::strtod(tok.c_str(), nullptr);
-        out.int_ = static_cast<int64_t>(out.dbl_);
+        if (out.dbl_ >= -9223372036854775808.0 && out.dbl_ < 9223372036854775808.0) {
+            out.int_ = static_cast<int64_t>(out.dbl_);
+        } else {
+            out.int_ = 0;
+        }
         return true;
     }
 

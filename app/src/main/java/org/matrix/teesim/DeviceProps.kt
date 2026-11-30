@@ -112,7 +112,7 @@ object DeviceProps {
         val isYmd = component != "system"
         val v = language.trim()
         return when {
-            v.isEmpty() -> harvested
+            v.isEmpty() || v.equals("harvested", true) -> harvested
             v.equals("no", true) -> 0
             v.equals("system_property", true) -> {
                 val prop =

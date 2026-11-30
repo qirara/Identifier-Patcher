@@ -3,7 +3,7 @@
 // tests/domain.test.mjs, which is why nothing here touches the DOM or the bridge.
 
 import {
-  FIELDS, KEYBOX_RE, APP_ENTRY_RE, PROFILE_RE, VERSION,
+  FIELDS, KEYBOX_RE, APP_ENTRY_RE, WILDCARD_ENTRY, PROFILE_RE, VERSION,
 } from "./schema.js";
 import { getPath } from "./path.js";
 
@@ -26,6 +26,7 @@ export function validateProfile(name, profile) {
 
     if (f.type === "applist" || f.type === "scope") {
       const apps = Array.isArray(value) ? value : [];
+      const mode = (profile && profile.mode) || "hardware";
       // "At least one app" no longer holds when auto-include covers the profile: an empty
       // apps list is fine precisely when autoIncludeNewApps is on (the daemon then targets
       // every unclaimed user app, so there is nothing to hand-pick).
@@ -33,9 +34,15 @@ export function validateProfile(name, profile) {
       if (f.required && apps.length < 1 && !autoIncludes) {
         errors.push({ field: f.key, msg: "At least one app is required (or turn on Auto-include new apps)." });
       }
-      // Each entry is a package name, a package@user name, OR a raw uid: token (APP_ENTRY_RE),
-      // not package-only.
+      // Each entry is a package name, a package@user name, a raw uid: token (APP_ENTRY_RE),
+      // or the catch-all "*" wildcard (hardware mode only).
       for (const entry of apps) {
+        if (entry === WILDCARD_ENTRY) {
+          if (mode !== "hardware") {
+            errors.push({ field: f.key, msg: "Wildcard '*' is only supported in hardware mode." });
+          }
+          continue;
+        }
         if (typeof entry !== "string" || !APP_ENTRY_RE.test(entry)) {
           errors.push({ field: f.key, msg: `Invalid app entry: ${entry}` });
         }
@@ -45,11 +52,12 @@ export function validateProfile(name, profile) {
 
     if (f.key === "keybox") {
       const mode = (profile && profile.mode) || "hardware";
+      const validKeybox = typeof value === "string" && KEYBOX_RE.test(value) && !value.includes("..");
       if (mode !== "hardware") {
-        if (!value || !KEYBOX_RE.test(value)) {
+        if (!value || !validKeybox) {
           errors.push({ field: f.key, msg: "A keybox ending in .xml is required for patch and generation modes." });
         }
-      } else if (value && !KEYBOX_RE.test(value)) {
+      } else if (value && !validKeybox) {
         errors.push({ field: f.key, msg: "Keybox filename must end in .xml." });
       }
       continue;

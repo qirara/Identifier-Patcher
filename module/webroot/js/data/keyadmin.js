@@ -87,14 +87,23 @@ const TOKEN_FILE = DIR + "/admin.token";
 
 // The admin token gates every request. It is a root-only file, so we read it once
 // through the bridge (the single path that has root) and memoize it for the life
-// of the page. A concurrent second call reuses the same in-flight promise.
+// of the page. A concurrent second call reuses the same in-flight promise. An empty
+// or failed read clears the memo so a daemon that starts slightly later is picked up.
 let tokenPromise = null;
 function getToken() {
   if (!tokenPromise) {
     tokenPromise = readFile(TOKEN_FILE).then((s) => {
       const t = (s || "").trim();
+      if (!t) {
+        tokenPromise = null;
+        console.warn("[keyAdmin] admin token empty from %s; will retry", TOKEN_FILE);
+        return "";
+      }
       console.log("[keyAdmin] admin token loaded (%d chars) from %s", t.length, TOKEN_FILE);
       return t;
+    }, (err) => {
+      tokenPromise = null;
+      throw err;
     });
   }
   return tokenPromise;
@@ -146,6 +155,9 @@ async function request(method, path, body) {
     const ok = data ? data.ok !== false : r.errno === 0;
     console.log("[keyAdmin] ← %s %s errno=%o ok=%o in %dms", method, path, r.errno, ok, Date.now() - t0);
     if (!ok) {
+      if (data && /unauthorized|forbidden|token/i.test(String(data.error || ""))) {
+        tokenPromise = null; // daemon may have restarted and rotated admin.token
+      }
       console.warn("[keyAdmin] ✗ %s %s body:", method, path, data);
       // The daemon reports failures two ways: key ops use { ok:false, error }, while the canary
       // endpoints use { ok:false, message }. Surface either so a failed canaryInstall keeps the

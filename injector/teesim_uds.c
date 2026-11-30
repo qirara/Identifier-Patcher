@@ -36,6 +36,8 @@ static void die(const char *msg) {
   exit(1);
 }
 
+#define MAX_RESPONSE_BYTES (64u * 1024u * 1024u)
+
 // Read a whole file into a freshly malloc'd buffer. *len gets the byte count. Caller frees.
 static char *read_file(const char *path, size_t *len) {
   FILE *f = fopen(path, "rb");
@@ -47,7 +49,13 @@ static char *read_file(const char *path, size_t *len) {
   char *buf = malloc((size_t)sz + 1);
   if (!buf) die("malloc body");
   size_t got = fread(buf, 1, (size_t)sz, f);
+  int had_err = ferror(f);
   fclose(f);
+  if (had_err) {
+    free(buf);
+    errno = EIO;
+    die("read body-file");
+  }
   buf[got] = '\0';
   *len = got;
   return buf;
@@ -60,14 +68,24 @@ static char *read_all(int fd, size_t *len) {
   if (!buf) die("malloc response");
   for (;;) {
     if (n == cap) {
-      cap *= 2;
-      char *nb = realloc(buf, cap);
-      if (!nb) die("realloc response");
+      if (cap >= MAX_RESPONSE_BYTES) {
+        free(buf);
+        fprintf(stderr, "teesim-uds: response exceeds %u bytes\n", MAX_RESPONSE_BYTES);
+        exit(1);
+      }
+      size_t next_cap = cap <= MAX_RESPONSE_BYTES / 2 ? cap * 2 : MAX_RESPONSE_BYTES;
+      char *nb = realloc(buf, next_cap);
+      if (!nb) {
+        free(buf);
+        die("realloc response");
+      }
       buf = nb;
+      cap = next_cap;
     }
     ssize_t r = read(fd, buf + n, cap - n);
     if (r < 0) {
       if (errno == EINTR) continue;
+      free(buf);
       die("read response");
     }
     if (r == 0) break;
@@ -121,6 +139,10 @@ static void b64_stdout(const unsigned char *src, size_t len) {
   }
 }
 
+static int has_crlf(const char *s) {
+  return strpbrk(s, "\r\n") != NULL;
+}
+
 int main(int argc, char **argv) {
   if (argc < 5) {
     fprintf(stderr, "usage: teesim-uds SOCK METHOD PATH TOKEN [--b64] [--body-file FILE]\n");
@@ -130,6 +152,10 @@ int main(int argc, char **argv) {
   const char *method = argv[2];
   const char *path = argv[3];
   const char *token = argv[4];
+  if (has_crlf(method) || has_crlf(path) || has_crlf(token)) {
+    fprintf(stderr, "teesim-uds: invalid control character in request parameter\n");
+    return 1;
+  }
   int b64 = 0;
   const char *body_file = NULL;
   for (int i = 5; i < argc; i++) {

@@ -38,6 +38,8 @@ object Scope {
         PACKAGE,
         /** An advanced `uid:N` token; [Explicit.uid] is N, [Explicit.pkg] is null. */
         RAW_UID,
+        /** Catch-all `"*"` entry (hardware mode only): matches any caller not claimed elsewhere. */
+        WILDCARD,
         /**
          * A package-shaped name that is not installed for its user (uid -1, but [Explicit.pkg] is
          * kept), or a genuinely malformed entry (uid -1, [Explicit.pkg] null).
@@ -47,10 +49,10 @@ object Scope {
 
     /**
      * One resolved `apps[]` entry, in the same order as written. [pkg] is non-null for anything
-     * package-shaped (installed or not) and null for a `uid:N` token or a malformed entry — which
-     * is exactly the "is this a wire package name?" test [ProfileScope.packageNames] uses. [userId]
-     * is the Android user the entry names: 0 for a plain package name, N for `pkg@N`, and (for a
-     * raw uid token) the user that uid already encodes.
+     * package-shaped (installed or not) and null for a `uid:N` token, `"*"` wildcard, or malformed
+     * entry — which is exactly the "is this a wire package name?" test [ProfileScope.packageNames]
+     * uses. [userId] is the Android user the entry names: 0 for a plain package name, N for
+     * `pkg@N`, and (for a raw uid token) the user that uid already encodes.
      */
     data class Explicit(
         val entry: String,
@@ -67,6 +69,7 @@ object Scope {
         // WebUI needs the two apart: "auto-include on, nothing new yet" reads very differently from
         // "auto-include off", and an empty autoUids alone cannot tell them apart.
         val autoInclude: Boolean,
+        val wildcard: Boolean, // true when a hardware-mode profile includes "*" catch-all
         val explicit: List<Explicit>, // one per apps[] entry, in order
         val autoUids: Set<Int>, // extra uids contributed by autoIncludeNewApps
         val packageNames: List<String>, // wire packages[]: every package-shaped entry, verbatim
@@ -95,6 +98,9 @@ object Scope {
      */
     fun parse(entry: String): Explicit {
         val e = entry.trim()
+        if (e == "*") {
+            return Explicit(e, Kind.WILDCARD, -1, null, 0)
+        }
         if (e.startsWith("uid:")) {
             val digits = e.substring(4)
             val n =
@@ -185,6 +191,7 @@ object Scope {
         val packageUsers = ArrayList<Int>()
         val uids = LinkedHashSet<Int>()
         val uidPackages = LinkedHashMap<Int, String>()
+        var wildcard = false
         // The secondary users a primary-user entry might ALSO want to name. Resolved once, and only
         // on the logging (push) path — the point of it is the hint below, which the quiet
         // aggregators do not emit anyway.
@@ -224,6 +231,20 @@ object Scope {
                 Kind.RAW_UID -> {
                     uids.add(x.uid)
                     if (!quiet) log.info("Scope[$id]: raw uid:${x.uid} (user ${x.userId})")
+                }
+                Kind.WILDCARD -> {
+                    if (profile.mode == "hardware") {
+                        wildcard = true
+                        if (!quiet) {
+                            log.info(
+                                "Scope[$id]: '*' catch-all enabled (hardware mode; matches any caller not claimed elsewhere)"
+                            )
+                        }
+                    } else if (!quiet) {
+                        log.warning(
+                            "Scope[$id]: '*' wildcard is only supported in hardware mode (ignored)"
+                        )
+                    }
                 }
                 Kind.INVALID -> {
                     if (quiet) Unit
@@ -291,21 +312,23 @@ object Scope {
             )
 
         val invalidCount = explicit.count { it.kind == Kind.INVALID }
+        val wildcardNote = if (wildcard) ", wildcard=*" else ""
         if (!quiet)
             log.info(
                 "Scope[$id]: effective = ${packageNames.size} package-match name(s), ${uids.size} caller uid(s) " +
-                    "${uids.sorted()}, $invalidCount invalid/uninstalled, ${autoUids.size} auto"
+                    "${uids.sorted()}, $invalidCount invalid/uninstalled, ${autoUids.size} auto$wildcardNote"
             )
 
         if (!quiet)
             log.flush(
                 id,
-                "${packageNames.size} package(s), ${uids.size} uid(s), ${autoUids.size} auto",
+                "${packageNames.size} package(s), ${uids.size} uid(s), ${autoUids.size} auto$wildcardNote",
             )
 
         return ProfileScope(
             profileId = id,
             autoInclude = profile.autoIncludeNewApps,
+            wildcard = wildcard,
             explicit = explicit,
             autoUids = autoUids,
             packageNames = packageNames,
@@ -360,7 +383,8 @@ object Scope {
         for (s in scopes) {
             val line =
                 "Scope: snapshot[${s.profileId}] ${s.packageNames.size} package(s), " +
-                    "${s.uids.size} uid(s), ${s.autoUids.size} auto, autoInclude=${s.autoInclude}"
+                    "${s.uids.size} uid(s), ${s.autoUids.size} auto, autoInclude=${s.autoInclude}" +
+                    if (s.wildcard) ", wildcard=true" else ""
             if (lastSnapshotLine.put(s.profileId, line) != line) SystemLogger.info(line)
         }
     }

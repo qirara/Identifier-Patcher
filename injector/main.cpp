@@ -622,10 +622,10 @@ static bool remote_call_entry(int pid, struct user_regs_struct &regs, uintptr_t 
     std::vector<uintptr_t> args = {remote_handle};
     uintptr_t result = remote_call(pid, regs, entry_addr, libc_return_addr, args);
 
-    // The return value of the entry point is logged, but not necessarily checked for success.
-    // The interpretation of the return value depends on the injected library's contract.
-    LOGI("remote_call_entry: returned %p", reinterpret_cast<void *>(result));
-    return true; // Return true if the call itself completed, regardless of its return value.
+    // entry() returns bool (low byte non-zero on success); remote_call also returns 0 on fault.
+    const bool ok = (result & 0xFFu) != 0;
+    LOGI("remote_call_entry: returned %p (ok=%d)", reinterpret_cast<void *>(result), ok ? 1 : 0);
+    return ok;
 }
 
 /**
@@ -655,34 +655,58 @@ private:
 };
 
 /**
- * @brief Copies a file from source to destination.
+ * @brief Safely copies a file to a newly created regular file (O_CREAT | O_EXCL | O_NOFOLLOW)
+ * and sets mode via fchmod on the opened descriptor to avoid symlink and TOCTOU races.
  *
  * @param src Absolute path to source file.
- * @param dst Absolute path to destination file.
+ * @param dst Absolute path to destination file (must not already exist).
+ * @param mode Final file mode applied via fchmod before closing.
  * @return True on success, false on failure.
  */
-static bool copy_file(const char* src, const char* dst) {
-    std::ifstream src_file(src, std::ios::binary);
-    std::ofstream dst_file(dst, std::ios::binary);
-
-    if (!src_file) {
-        PLOGE("copy_file: open source %s", src);
+static bool copy_file_exclusive(const char* src, const char* dst, mode_t mode) {
+    UniqueFd src_fd = open(src, O_RDONLY | O_CLOEXEC);
+    if (src_fd == -1) {
+        PLOGE("copy_file_exclusive: open source %s", src);
         return false;
     }
-    if (!dst_file) {
-        PLOGE("copy_file: open destination %s", dst);
+    UniqueFd dst_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (dst_fd == -1) {
+        PLOGE("copy_file_exclusive: create destination %s", dst);
         return false;
     }
 
-    dst_file << src_file.rdbuf();
-    return src_file.good() && dst_file.good();
+    char buf[16384];
+    while (true) {
+        ssize_t r = read(src_fd, buf, sizeof(buf));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            PLOGE("copy_file_exclusive: read %s", src);
+            return false;
+        }
+        if (r == 0) break;
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(dst_fd, buf + off, static_cast<size_t>(r - off));
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                PLOGE("copy_file_exclusive: write %s", dst);
+                return false;
+            }
+            off += w;
+        }
+    }
+    if (fchmod(dst_fd, mode) != 0) {
+        PLOGE("copy_file_exclusive: fchmod %s", dst);
+        return false;
+    }
+    return true;
 }
 
 /**
  * @brief Performs injection via the "Staging" method.
  *
  * This strategy is used when direct FD passing fails (e.g., due to Seccomp filters).
- * 1. Copies the library to a world-readable location (/data/local/tmp).
+ * 1. Copies the library to a uniquely created file in /data/local/tmp (O_EXCL | O_NOFOLLOW).
  * 2. Loads it via standard dlopen().
  * 3. Immediately deletes the file to hide tracks.
  *
@@ -700,9 +724,9 @@ static std::optional<uintptr_t> inject_via_staging(int pid, struct user_regs_str
                                                    const char *lib_path, uintptr_t libc_return_addr) {
     LOGI("inject_via_staging: falling back to a staged copy");
 
-    // Generate a random path in /data/local/tmp
+    // Generate a high-entropy random path in /data/local/tmp
     // /data/local/tmp is chosen because it is traversable by most contexts.
-    std::string staged_path = "/data/local/tmp/lib" + generateMagic(8) + ".so";
+    std::string staged_path = "/data/local/tmp/lib" + generateMagic(constants::kMagicLength) + ".so";
 
     // Ensure the file is deleted when this function exits (Success or Failure).
     // The kernel keeps the inode alive for the mapped process even after unlink.
@@ -710,16 +734,9 @@ static std::optional<uintptr_t> inject_via_staging(int pid, struct user_regs_str
 
     LOGD("inject_via_staging: staging to %s", staged_path.c_str());
 
-    //  Copy the library
-    if (!copy_file(lib_path, staged_path.c_str())) {
+    // Copy the library exclusively (no symlink follow) and set 0644 via fchmod on the open fd.
+    if (!copy_file_exclusive(lib_path, staged_path.c_str(), 0644)) {
         LOGE("inject_via_staging: copy failed");
-        return std::nullopt;
-    }
-
-    // Set Permissions to 644 (RW-R--R--)
-    // This allows the target process (likely running as a specific UID) to read the file.
-    if (chmod(staged_path.c_str(), 0644) != 0) {
-        PLOGE("inject_via_staging: chmod");
         return std::nullopt;
     }
 
@@ -849,15 +866,32 @@ bool inject_library(int pid, const char *lib_path, const char *entry_name) {
         return false;
     }
 
-    // 2. Wait for the target process to stop after attachment.
-    int status;
-    if (!wait_for_trace(pid, &status, __WALL)) {
-        LOGE("inject_library: target=%d did not stop after attach", pid);
-        return false;
+    // 2. Wait for the target process to stop with SIGSTOP after attachment.
+    // An unrelated pending signal may arrive before SIGSTOP; forward it and keep waiting.
+    int status = 0;
+    bool got_sigstop = false;
+    for (int attempt = 0; attempt < 16; ++attempt) {
+        if (!wait_for_trace(pid, &status, __WALL)) {
+            LOGE("inject_library: target=%d did not stop after attach", pid);
+            return false;
+        }
+        if (WIFSTOPPED(status) && WSTOPSIG(status) == SIGSTOP) {
+            got_sigstop = true;
+            break;
+        }
+        if (WIFSTOPPED(status)) {
+            int sig = WSTOPSIG(status);
+            LOGD("inject_library: target=%d stopped by signal %s(%d) before SIGSTOP; forwarding",
+                 pid, sigabbrev_np(sig), sig);
+            if (ptrace(PTRACE_CONT, pid, 0, sig) == -1) {
+                PLOGE("inject_library: PTRACE_CONT pid=%d forwarding signal %d", pid, sig);
+                return false;
+            }
+            continue;
+        }
+        break;
     }
-
-    // Verify the stop reason is SIGSTOP (expected after PTRACE_ATTACH).
-    if (!WIFSTOPPED(status) || WSTOPSIG(status) != SIGSTOP) {
+    if (!got_sigstop) {
         LOGE("inject_library: target=%d stopped by %s, expected SIGSTOP", pid,
              parse_status(status).c_str());
         return false;

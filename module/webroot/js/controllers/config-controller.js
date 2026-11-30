@@ -273,6 +273,7 @@ export function create(mount) {
     const cur = (config.profiles[scoping] || {}).apps;
     renderScope(scopeHost, {
       profileName: scoping,
+      mode: p.mode || "hardware",
       apps: scopeDraft,
       packages: packagesCache,
       claimedByOther: claimedByOther(scoping),

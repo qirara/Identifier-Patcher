@@ -598,6 +598,7 @@ object KeyAdmin {
                     JSONObject()
                         .put("id", s.profileId)
                         .put("autoInclude", s.autoInclude)
+                        .put("wildcard", s.wildcard)
                         // The entries as written, so a pkg@user target reads as one — packageNames
                         // alone would show two users' copies of an app as the same line twice.
                         .put(
@@ -888,7 +889,8 @@ object KeyAdmin {
      */
     private fun safeDownloadName(raw: String?): String {
         val cleaned = (raw ?: "").replace(Regex("[\\x00-\\x1f/\\\\\"]"), "").trim().take(128)
-        return if (cleaned.isEmpty()) "teesim-logs.log" else cleaned
+        return if (cleaned.isEmpty() || cleaned == "." || cleaned == "..") "teesim-logs.log"
+        else cleaned
     }
 
     /**
@@ -1083,7 +1085,14 @@ object KeyAdmin {
             } catch (e: Exception) {
                 return null
             }
-        val p = cfg.profiles.firstOrNull { prof -> prof.apps.any { it in apps } } ?: return null
+        val p =
+            cfg.profiles.firstOrNull { prof ->
+                prof.mode != "hardware" &&
+                    prof.apps.any { entry ->
+                        val pkg = entry.trim().substringBefore('@')
+                        pkg != "*" && !pkg.startsWith("uid:") && pkg in apps
+                    }
+            } ?: return null
         return p.id to p.keybox
     }
 

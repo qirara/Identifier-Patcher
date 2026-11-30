@@ -124,8 +124,8 @@ object Resolver {
             o.put("keyboxB64", "")
         }
 
-        // Operation mode: "hardware" (zero-keybox hardware TEE ID override), "patch" re-signs the real
-        // hardware attestation with keybox, "generation" mints whole key in software TA.
+        // Operation mode: "hardware" (zero-keybox hardware TEE ID override), "patch" re-signs the
+        // real hardware attestation with keybox, "generation" mints whole key in software TA.
         o.put("mode", p.mode)
 
         // Security level is not a profile choice: it is the device's real harvested level, except
@@ -140,12 +140,11 @@ object Resolver {
             ),
         )
 
-        // osVersion: system_property -> the harvested device value, omitted when absent;
-        // else the parsed literal, omitted when it can't be parsed. A missing osVersion is reported
-        // as "not set" rather than a synthesized default.
+        // osVersion: empty / harvested -> the harvested device value, omitted when absent;
+        // system_property -> live build property; else parsed literal.
         val osVersion =
             when {
-                p.osVersion.isBlank() -> harvest.osVersion
+                p.osVersion.isBlank() || p.osVersion.equals("harvested", true) -> harvest.osVersion
                 p.osVersion.equals("system_property", true) -> DeviceProps.propOsVersion()
                 else -> DeviceProps.parseOsVersion(p.osVersion)
             }
@@ -212,6 +211,7 @@ object Resolver {
         }
         o.put("uids", uids)
         o.put("uidPackages", uidPackages)
+        o.put("wildcard", scope.wildcard && p.mode == "hardware")
         return o
     }
 

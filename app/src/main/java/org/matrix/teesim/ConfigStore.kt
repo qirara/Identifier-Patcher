@@ -14,10 +14,11 @@ object ConfigStore {
     class ConfigException(message: String) : Exception(message)
 
     // The accepted apps[] entry shapes: a package name (the app as installed for the primary user),
-    // the same name suffixed with @N for Android user N (a work profile or a secondary user), or
-    // the advanced raw-uid token uid:N.
+    // the same name suffixed with @N for Android user N (a work profile or a secondary user), the
+    // advanced raw-uid token uid:N, or "*" (catch-all wildcard, hardware mode only).
     private val PKG_RE = Regex("^[A-Za-z0-9_.]+(@\\d+)?$")
     private val UID_RE = Regex("^uid:\\d+$")
+    private val KEYBOX_RE = Regex("^[A-Za-z0-9._-]+\\.xml$")
 
     /** One profile as written by the WebUI, before resolution against the device. */
     data class ProfileConfig(
@@ -27,7 +28,7 @@ object ConfigStore {
         val patchSystem: String,
         val patchVendor: String,
         val patchBoot: String,
-        val osVersion: String, // system_property | "16" | "16.0.0" | "160000"
+        val osVersion: String, // harvested | system_property | "16" | "16.0.0" | "160000"
         val brand: String,
         val device: String,
         val product: String,
@@ -71,7 +72,7 @@ object ConfigStore {
         if (profilesObj.length() == 0) throw ConfigException("config.json has no profiles")
 
         val seenApps =
-            HashMap<String, String>() // apps[] entry (package or uid:N) -> owning profile id
+            HashMap<String, String>() // apps[] entry (package, uid:N, or "*") -> owning profile id
         val seenUids =
             HashMap<Int, String>() // effective caller uid -> owning profile id (cross-check)
         var autoIncludeProfiles =
@@ -83,22 +84,31 @@ object ConfigStore {
             val id = ids.next()
             val p = profilesObj.getJSONObject(id)
 
-            // Operation mode: hardware (real hardware TEE with ATTESTATION_ID_* overrides, zero keybox),
-            // patch (re-sign the real hardware attestation with keybox), or generation (mint whole key in software TA).
+            // Operation mode: hardware (the real TEE, with ATTESTATION_ID_* overrides and no
+            // keybox), patch (re-sign the real hardware attestation with the keybox), or generation
+            // (mint the whole key in the software TA).
             val mode = p.optString("mode", "hardware").trim().lowercase()
             if (mode != "hardware" && mode != "patch" && mode != "generation")
-                throw ConfigException("profile '$id' has invalid mode '$mode' (hardware | patch | generation)")
+                throw ConfigException(
+                    "profile '$id' has invalid mode '$mode' (hardware | patch | generation)"
+                )
 
             // Only patch and generation sign with a keybox. Hardware mode never reads one, so a
             // keybox name left over in a hardware profile (say, from an earlier patch-mode pick in
             // the WebUI) is ignored rather than allowed to reject the whole config, which would
-            // leave the module with nothing pushed at all.
+            // leave the module with nothing pushed at all. A keybox that IS used must be a plain
+            // *.xml name, the rule the WebUI enforces too: with no path separator it can only ever
+            // name a file inside the data directory.
             val keybox = p.optString("keybox", "").trim()
             if (mode != "hardware") {
                 if (keybox.isEmpty()) throw ConfigException("profile '$id' has no keybox")
+                if (!KEYBOX_RE.matches(keybox))
+                    throw ConfigException("profile '$id' has an invalid keybox name '$keybox'")
                 val keyboxFile = File(Const.DATA_DIR, keybox)
                 if (!keyboxFile.isFile)
-                    throw ConfigException("profile '$id' keybox not found: ${keyboxFile.absolutePath}")
+                    throw ConfigException(
+                        "profile '$id' keybox not found: ${keyboxFile.absolutePath}"
+                    )
             }
 
             val patch = p.optJSONObject("patchLevel") ?: JSONObject()
@@ -121,12 +131,16 @@ object ConfigStore {
                     "profile '$id' has no apps (and does not auto-include new apps)"
                 )
 
-            // Each apps[] entry is a package name, a pkg@user name, or the advanced raw-uid token
-            // uid:N. Validate the shape here so a typo can't silently slip through to routing, and
-            // keep the per-entry uniqueness (a package/user pair OR a uid token may live in only
-            // one profile — the router needs exactly one owner per caller).
+            // Each apps[] entry is a package name, a pkg@user name, the advanced raw-uid token
+            // uid:N, or "*" (wildcard catch-all, allowed only in hardware mode). Validate the shape
+            // here so a typo can't silently slip through to routing, and keep per-entry uniqueness.
             for (entry in apps) {
-                if (PKG_RE.matches(entry)) {
+                if (entry == "*") {
+                    if (mode != "hardware")
+                        throw ConfigException(
+                            "profile '$id' uses wildcard '*' which is only supported in hardware mode"
+                        )
+                } else if (PKG_RE.matches(entry)) {
                     // a package name, optionally naming the user it lives in — nothing further to
                     // validate
                 } else if (UID_RE.matches(entry)) {
@@ -138,7 +152,7 @@ object ConfigStore {
                 } else {
                     throw ConfigException(
                         "profile '$id' app entry '$entry' is neither a package name (optionally " +
-                            "@<user>) nor a uid:N token"
+                            "@<user>), a uid:N token, nor '*' (hardware mode)"
                     )
                 }
                 val prev = seenApps.put(entry, id)
@@ -147,6 +161,7 @@ object ConfigStore {
                         "app entry '$entry' appears in both profile '$prev' and '$id' " +
                             "(routing requires one profile per package/uid)"
                     )
+                if (entry == "*") continue
                 // The literal-string check above misses two entries that DIFFER textually but
                 // resolve to the SAME caller uid — a package vs a uid:N token (com.foo vs
                 // uid:10123), or two packages that share a uid (a sharedUserId pair). Both would
@@ -203,8 +218,8 @@ object ConfigStore {
     private var observer: FileObserver? = null
 
     /**
-     * Watch the data dir for config.json / keybox changes and invoke [onChange]. Uses the
-     * directory-level FileObserver (editors write via a temp file + rename).
+     * Watch the data dir for config.json / overrides.json / keybox changes and invoke [onChange].
+     * Uses the directory-level FileObserver (editors write via a temp file + rename).
      */
     fun watch(onChange: () -> Unit) {
         File(Const.DATA_DIR).mkdirs()
@@ -213,13 +228,17 @@ object ConfigStore {
             object : FileObserver(File(Const.DATA_DIR), mask) {
                 override fun onEvent(event: Int, path: String?) {
                     path ?: return
-                    if (path == "config.json" || path.endsWith(".xml")) {
+                    if (
+                        path == "config.json" || path == "overrides.json" || path.endsWith(".xml")
+                    ) {
                         SystemLogger.info("ConfigStore: change detected in $path")
                         onChange()
                     }
                 }
             }
         observer?.startWatching()
-        SystemLogger.info("ConfigStore: watching ${Const.DATA_DIR} for config/keybox changes")
+        SystemLogger.info(
+            "ConfigStore: watching ${Const.DATA_DIR} for config/override/keybox changes"
+        )
     }
 }

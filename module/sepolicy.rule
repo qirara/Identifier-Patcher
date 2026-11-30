@@ -8,10 +8,14 @@
 # access to reach it. Best-effort: the exact daemon domain differs per manager (and these root domains
 # are commonly permissive).
 allow keystore self unix_stream_socket { create bind listen accept getopt setopt read write shutdown }
-allow keystore keystore_data_file sock_file { create bind unlink read write open getattr setattr }
+allow keystore self unix_dgram_socket { create bind read write getopt setopt shutdown }
+allow keystore keystore_data_file sock_file { create unlink read write open getattr setattr }
 allow ksu keystore unix_stream_socket connectto
 allow su keystore unix_stream_socket connectto
 allow magisk keystore unix_stream_socket connectto
+allow ksu keystore unix_dgram_socket sendto
+allow su keystore unix_dgram_socket sendto
+allow magisk keystore unix_dgram_socket sendto
 allow ksu keystore_data_file dir search
 allow su keystore_data_file dir search
 allow magisk keystore_data_file dir search
@@ -21,28 +25,43 @@ allow magisk keystore_data_file sock_file { read write open getattr }
 
 # The control daemon serves its WebUI admin endpoint on a FILESYSTEM unix socket under /data/adb
 # (adb_data_file), which the WebUI reaches via its root shell and the teesim-uds client. The daemon and
-# that shell both run in a root-manager domain — su on KernelSU/APatch, magisk on Magisk — so grant both
-# the listening-socket, connectto, and sock_file permissions. Best-effort: the exact domain differs per
-# manager (and these root domains are commonly permissive), mirroring the control-socket note above.
+# that shell both run in a root-manager domain — ksu/su on KernelSU/BakaSU/APatch, magisk on Magisk —
+# so grant each the listening-socket, connectto, and sock_file permissions (one domain per rule so
+# missing domains on another manager never invalidate the rest).
+allow ksu self unix_stream_socket { create bind listen accept getopt setopt read write shutdown connectto }
 allow su self unix_stream_socket { create bind listen accept getopt setopt read write shutdown connectto }
 allow magisk self unix_stream_socket { create bind listen accept getopt setopt read write shutdown connectto }
+allow ksu su unix_stream_socket connectto
+allow su ksu unix_stream_socket connectto
 allow su magisk unix_stream_socket connectto
 allow magisk su unix_stream_socket connectto
+allow ksu adb_data_file sock_file { create unlink read write open getattr setattr }
 allow su adb_data_file sock_file { create unlink read write open getattr setattr }
 allow magisk adb_data_file sock_file { create unlink read write open getattr setattr }
 
 # The daemon now reads logd DIRECTLY, in-process, through liblog's reader API (libteesim_logcat.so),
 # instead of spawning a `logcat` child. Reading the log stream means connecting to logd's reader
-# socket, so grant the daemon's root-manager domain (su on KernelSU/APatch, magisk on Magisk) that
-# access. Best-effort per manager, as above; these root domains are commonly permissive.
+# socket, so grant the daemon's root-manager domain (ksu/su on KernelSU/BakaSU/APatch, magisk on Magisk)
+# that access. Best-effort per manager, as above; these root domains are commonly permissive.
+allow ksu logd unix_stream_socket connectto
 allow su logd unix_stream_socket connectto
 allow magisk logd unix_stream_socket connectto
+allow ksu logdr_socket sock_file write
 allow su logdr_socket sock_file write
 allow magisk logdr_socket sock_file write
 
-# The `inject` binary attaches to the keystore process with PTRACE_ATTACH (it runs
-# in the crash_dump domain), and keystore then dlopen()s the interceptor .so that
-# lives under /data/adb (adb_data_file). Both are required for injection to work on
-# an enforcing-SELinux device.
+# The `inject` binary attaches to the keystore process with PTRACE_ATTACH and passes the library FD
+# over SCM_RIGHTS (a unix_dgram socket the remote keystore process creates), and keystore then
+# dlopen()s the interceptor .so that lives under /data/adb (adb_data_file). The process/file grants
+# stay broad on purpose: both sides are already highly privileged, the exact ptrace/dlopen
+# permission set differs across kernels and ROMs, and a missing one silently breaks injection on an
+# enforcing device — not worth trading working injection for marginal narrowing we cannot verify on
+# every target. The SCM_RIGHTS fd-passing and dgram rules below are additive (the earlier builds
+# lacked them, so FD passing fell back to the staging copy).
 allow crash_dump keystore process *
+allow crash_dump keystore unix_dgram_socket sendto
+allow keystore crash_dump fd use
+allow keystore ksu fd use
+allow keystore su fd use
+allow keystore magisk fd use
 allow keystore adb_data_file file *

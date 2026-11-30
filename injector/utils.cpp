@@ -69,7 +69,13 @@ constexpr size_t kMsgBufferSize = 64;               // Buffer size for generic m
 constexpr size_t kStatusBufferSize = 128;           // Buffer size for wait status parsing.
 constexpr int kInvalidFd = -1;                      // Represents an invalid file descriptor.
 constexpr uintptr_t kStackAlignment = 0xf;          // Stack alignment requirement (16 bytes for many architectures).
-constexpr int kMaxRegisterArgs = 8;                 // Maximum number of arguments passed via registers (e.g., AArch64).
+#if defined(__x86_64__)
+constexpr int kMaxRegisterArgs = 6;                 // System V AMD64 ABI passes 6 integer args in registers.
+#elif defined(__aarch64__)
+constexpr int kMaxRegisterArgs = 8;                 // AAPCS64 passes 8 integer args in x0-x7.
+#else
+constexpr int kMaxRegisterArgs = 4;
+#endif
 
 // Permission characters used in memory map parsing.
 constexpr char kReadPerm = 'r';
@@ -380,13 +386,19 @@ std::string get_addr_mem_region(const std::vector<lsplt::MapInfo> &map_info, uin
  * @param module_suffix The suffix of the module path (e.g., "libc.so").
  * @return The base address of the module, or nullptr if not found.
  */
+static bool matches_module_suffix(std::string_view path, std::string_view suffix) {
+    if (path.size() < suffix.size()) return false;
+    if (!path.ends_with(suffix)) return false;
+    return path.size() == suffix.size() || path[path.size() - suffix.size() - 1] == '/';
+}
+
 void *find_module_base(const std::vector<lsplt::MapInfo> &map_info, std::string_view module_suffix) {
     for (const auto &map : map_info) {
         // A module's base is typically its first segment with offset 0.
         //
         // No log line here: this runs twice (local, then remote) for every symbol resolved, and
         // find_func_addr already reports both bases together, once per module.
-        if (map.offset == 0 && map.path.ends_with(module_suffix)) {
+        if (map.offset == 0 && matches_module_suffix(map.path, module_suffix)) {
             return reinterpret_cast<void *>(map.start);
         }
     }
@@ -957,7 +969,8 @@ void *find_module_return_addr(const std::vector<lsplt::MapInfo> &map_info, std::
     for (const auto &map : map_info) {
         // Look for a readable, non-executable segment of the module.
         // This is a common heuristic for finding a safe return address for ptrace.
-        if (!(map.perms & PROT_EXEC) && (map.perms & PROT_READ) && map.path.ends_with(module_suffix)) {
+        if (!(map.perms & PROT_EXEC) && (map.perms & PROT_READ) &&
+            matches_module_suffix(map.path, module_suffix)) {
             return reinterpret_cast<void *>(map.start);
         }
     }
@@ -970,7 +983,8 @@ void *find_module_return_addr(const std::vector<lsplt::MapInfo> &map_info, std::
 /**
  * @brief Generates a random alphanumeric string of a specified length.
  *
- * Uses `std::random_device` for seeding and `std::mt19937` for pseudo-random number generation.
+ * Reads bytes from `/dev/urandom` using rejection sampling for unbiased selection,
+ * falling back to `std::random_device` if `/dev/urandom` cannot be opened.
  *
  * @param length The desired length of the magic string.
  * @return The generated magic string.
@@ -981,16 +995,36 @@ std::string generateMagic(size_t length) {
         return "";
     }
 
-    // Seed the random number generator using a hardware-entropy source if available.
-    std::mt19937 random_generator{std::random_device{}()};
-    // Distribution to pick a random character from kRandomChars.
-    std::uniform_int_distribution<size_t> char_distribution(0, kRandomChars.length() - 1);
-
     std::string magic_string;
-    magic_string.reserve(length); // Reserve memory to avoid reallocations.
+    magic_string.reserve(length);
 
-    for (size_t i = 0; i < length; i++) {
-        magic_string += kRandomChars[char_distribution(random_generator)];
+    const size_t alphabet_len = kRandomChars.length();
+    const unsigned int limit = 256u - (256u % static_cast<unsigned int>(alphabet_len));
+
+    UniqueFd urandom_fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (urandom_fd != kInvalidFd) {
+        uint8_t buf[64];
+        while (magic_string.size() < length) {
+            ssize_t r = read(urandom_fd, buf, sizeof(buf));
+            if (r < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (r == 0) break;
+            for (ssize_t i = 0; i < r && magic_string.size() < length; ++i) {
+                if (buf[i] < limit) {
+                    magic_string += kRandomChars[buf[i] % alphabet_len];
+                }
+            }
+        }
+    }
+
+    if (magic_string.size() < length) {
+        std::random_device rd;
+        std::uniform_int_distribution<size_t> char_distribution(0, alphabet_len - 1);
+        while (magic_string.size() < length) {
+            magic_string += kRandomChars[char_distribution(rd)];
+        }
     }
 
     return magic_string;

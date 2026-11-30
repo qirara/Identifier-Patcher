@@ -78,6 +78,9 @@ struct Profile {
   std::vector<std::string> uid_names;
   bool patch_mode = false;
   bool hardware_mode = false;
+  // Hardware mode only: the profile's apps[] holds "*", so it also takes every caller that no other
+  // profile claims by package or uid (isolated processes, system callers, apps installed later).
+  bool wildcard = false;
   std::vector<KeyParameter> id_params;
 
   // The TA that serves requests arriving at `level`. Software-level KeyMint is never wrapped, so any
@@ -93,7 +96,9 @@ std::vector<Profile> g_profiles;
 // Signalled by teesim_cfg_commit. Operations on one of our own key blobs wait on this rather than
 // failing while the daemon has not pushed a config yet; see WaitForDefaultTa.
 std::condition_variable g_cfg_cv;
-bool g_strongbox_ok = false;  // device can patch real StrongBox keys; else StrongBox forces generation
+// Device can patch real StrongBox keys; else StrongBox forces generation. Written by
+// teesim_cfg_commit under g_cfg_mu but read by generateKey without it, hence atomic.
+std::atomic<bool> g_strongbox_ok{false};
 // The device-wide MODULE_HASH to seed a freshly built TA with, so a generation-mode key carries the
 // tag keystore2 only sends once per boot (and never resends to a TA built afterwards). Preference:
 // the exact bytes keystore2 pushed via setAdditionalAttestationInfo, captured below; the daemon's own
@@ -266,6 +271,15 @@ RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t c
           return {prof.TaFor(level), prof.patch_mode, prof.hardware_mode, prof.id, prof.id_params, true};
         }
       }
+    }
+  }
+  // Catch-all: a hardware-mode profile whose apps[] holds "*" takes any caller that no explicit
+  // package or uid above claimed — an isolated process (GMS DroidGuard carries no app-id), a system
+  // caller, or an app installed after the last resolve. Explicit matches always win, since this
+  // runs only after both loops have missed.
+  for (const auto& prof : g_profiles) {
+    if (prof.hardware_mode && prof.wildcard) {
+      return {prof.TaFor(level), prof.patch_mode, prof.hardware_mode, prof.id, prof.id_params, true};
     }
   }
   return {};
@@ -1082,7 +1096,7 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
            LevelName(level_), t.id.empty() ? "-" : t.id.c_str(), KeyShape(keyParams).c_str(),
            attestationKey.has_value(),
            t.hardware_mode ? "hardware" : (t.patch_mode ? "patch" : "generation"),
-           g_strongbox_ok, rkp_gate);
+           g_strongbox_ok.load(std::memory_order_acquire), rkp_gate);
       LOGI("generateKey: params=%s", ParamsDesc(keyParams).c_str());
     } else {
       LOGD("generateKey: level=%s, %s, caller_attest_key=%d, not a target, rkp_gate=%s",
@@ -1160,6 +1174,10 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return NoRealHal(__func__);
     }
+    // Past here every path mints or re-signs in the TA. A keybox profile always has one (add_profile
+    // fails otherwise), but a leftover key minted by an earlier keybox config can route here under an
+    // all-hardware config that holds no TA — fail cleanly rather than dereference a null one.
+    if (!t.ta) return NoTa(__func__);
     // Creating an ATTESTATION KEY (ATTEST_KEY purpose) always mints it in the TA (ours). Unless the
     // caller named one of our keys as its attest key (the "ours" case just below), we ignore any
     // injected attest key and self-attest the new key under the keybox. This MUST come before the
@@ -1215,7 +1233,8 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
     }
     // No attest key. Patch mode re-roots the real hardware leaf under the keybox; a StrongBox that cannot
     // attest (g_strongbox_ok=false), or no real HAL, generates instead.
-    if (t.patch_mode && real_ && (level_ != SecurityLevel::STRONGBOX || g_strongbox_ok)) {
+    if (t.patch_mode && real_ &&
+        (level_ != SecurityLevel::STRONGBOX || g_strongbox_ok.load(std::memory_order_acquire))) {
       return PatchAttest(t.ta.get(), keyParams, out);
     }
     return Simulate(t.ta.get(), keyParams, attestationKey, out);
@@ -1293,6 +1312,9 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return NoRealHal(__func__);
     }
+    // Every path from here imports into the TA; guard a null one (a keybox key surviving into an
+    // all-hardware config) rather than dereference it.
+    if (!ta) return NoTa(__func__);
     auto km = ToKmVec(keyParams);
     auto ak = MakeAttestKey(attestationKey);
     TsCreationResult* res = nullptr;
@@ -1775,6 +1797,9 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   prof.ta_strongbox = WrapTa(ta_sb);
   prof.patch_mode = p->mode && std::string(p->mode) == "patch";
   prof.hardware_mode = is_hardware;
+  // "*" is a hardware-mode-only catch-all; the daemon sends it both as the wildcard flag and (for an
+  // older daemon) possibly as a "*" package entry handled in the loop below.
+  prof.wildcard = is_hardware && p->wildcard;
 
   if (p->ids) {
     auto addId = [&](Tag tag, const uint8_t* data, size_t len) {
@@ -1813,6 +1838,12 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   }
   for (int i = 0; i < p->n_packages && p->packages; ++i) {
     if (!p->packages[i]) continue;
+    if (std::strcmp(p->packages[i], "*") == 0) {
+      // A "*" entry is the catch-all, not a package name to match literally; honour it only in
+      // hardware mode and never add it to packages[].
+      if (is_hardware) prof.wildcard = true;
+      continue;
+    }
     // No package_users[] at all means an older daemon that only ever targeted the primary user.
     prof.packages.push_back({p->packages[i], p->package_users ? p->package_users[i] : 0});
   }
@@ -1824,10 +1855,10 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
     prof.uid_names.emplace_back(name);
   }
   LOGI("teesim_cfg_add_profile: staged profile '%s' (mode=%s, security_level=%s, %zu package(s), "
-       "%zu uid(s), %zu id_params)",
+       "%zu uid(s), %zu id_params, wildcard=%d)",
        prof.id.c_str(), prof.hardware_mode ? "hardware" : (prof.patch_mode ? "patch" : "generation"),
        LevelName(static_cast<SecurityLevel>(p->security_level)),
-       prof.packages.size(), prof.uids.size(), prof.id_params.size());
+       prof.packages.size(), prof.uids.size(), prof.id_params.size(), prof.wildcard);
   for (const auto& pkg : prof.packages)
     LOGD("teesim_cfg_add_profile:   package '%s' in user %d", pkg.name.c_str(), pkg.user_id);
   g_staging.push_back(std::move(prof));
@@ -1840,7 +1871,7 @@ extern "C" int teesim_cfg_commit(uint64_t /*epoch*/, char* /*err*/, size_t /*err
     std::lock_guard<std::mutex> lk(g_cfg_mu);
     g_profiles = std::move(g_staging);
     g_staging.clear();
-    g_strongbox_ok = g_stage_strongbox_ok;
+    g_strongbox_ok.store(g_stage_strongbox_ok, std::memory_order_release);
     n = static_cast<int>(g_profiles.size());
   }
   // Release anything parked in WaitForDefaultTa now that there is a TA to serve it.
@@ -1860,12 +1891,16 @@ extern "C" int teesim_cfg_commit(uint64_t /*epoch*/, char* /*err*/, size_t /*err
 extern "C" int teesim_rkp_target_kind(int32_t uid) {
   if (uid < 0) return TS_RKP_NOT_TARGET;
   std::lock_guard<std::mutex> lk(g_cfg_mu);
+  bool hw_wildcard = false;
   for (const auto& prof : g_profiles) {
+    if (prof.hardware_mode && prof.wildcard) hw_wildcard = true;
     for (int32_t u : prof.uids) {
       if (u == uid) return prof.hardware_mode ? TS_RKP_HARDWARE_TARGET : TS_RKP_KEYBOX_TARGET;
     }
   }
-  return TS_RKP_NOT_TARGET;
+  // Not explicitly claimed: a hardware "*" catch-all still covers it, and its keys are attested by
+  // the real KeyMint, so RKP must be allowed (never denied). Without a catch-all it is not a target.
+  return hw_wildcard ? TS_RKP_HARDWARE_TARGET : TS_RKP_NOT_TARGET;
 }
 
 extern "C" bool teesim_cfg_resign(const char* profile_id, const uint8_t* leaf, size_t leaf_len,

@@ -4,3 +4,4 @@ version=${REPLACEMEVER}
 versionCode=${REPLACEMEVERCODE}
 author=StevenWin818, JingMatrix
 description=Hardware TEE Attestation identifier patcher with WebUI support. Based on JingMatrix/TEESimulator.
+updateJson=https://raw.githubusercontent.com/qirara/Identifier-Patcher/v4/module/update.json

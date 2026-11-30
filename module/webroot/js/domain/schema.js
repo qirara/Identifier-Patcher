@@ -26,6 +26,7 @@ export const PKG_USER_RE = /^[A-Za-z0-9_.]+@\d+$/;
 // is valid when it is a package name, a package@user name, OR a uid token; APP_ENTRY_RE is that
 // union and is the per-item check the schema/validator use in place of the package-only PKG_RE.
 export const UID_RE = /^uid:\d+$/;
+export const WILDCARD_ENTRY = "*";
 export const APP_ENTRY_RE = /^([A-Za-z0-9_.]+(@\d+)?|uid:\d+)$/;
 
 // The package half and the user half of an apps[] entry. A bare package name is user 0, which is

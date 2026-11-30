@@ -963,7 +963,14 @@ extern "C" void teesim_cfg_begin(const TsBootInfo* boot) {
 extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   const bool is_hardware = p->mode && std::string(p->mode) == "hardware";
   Ta* ta = nullptr;
-  if (!is_hardware) {
+  if (is_hardware) {
+    // The legacy keystore path serves a target's whole key lifecycle from the TA and has no
+    // forward-and-rewrite step, so hardware mode is not implemented here: a profile without a TA is
+    // never a target (IsTarget), and its apps reach the real keystore untouched.
+    LOGW("teesim_cfg_add_profile: profile '%s' is in hardware mode, which the legacy keystore "
+         "(Android 10/11) interceptor does not implement; its apps pass through untouched",
+         p->id ? p->id : "?");
+  } else {
     ta = teesim_km_init_ex(p->keybox, p->keybox_len, p->security_level, p->os_version,
                            p->os_patchlevel, p->vendor_patchlevel, p->boot_patchlevel,
                            g_stage_vb_key.data(), g_stage_vb_key.size(), g_stage_vb_hash.data(),
@@ -973,13 +980,6 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
       LOGE("teesim_cfg_add_profile: profile %s failed to build (bad keybox?)", p->id ? p->id : "?");
       return false;
     }
-  } else {
-    // The legacy keystore path serves a target's whole key lifecycle from the TA and has no
-    // forward-and-rewrite step, so hardware mode is not implemented here: a profile without a TA is
-    // never a target (IsTarget), and its apps reach the real keystore untouched.
-    LOGW("teesim_cfg_add_profile: profile '%s' is in hardware mode, which the legacy keystore "
-         "(Android 10/11) interceptor does not implement; its apps pass through untouched",
-         p->id ? p->id : "?");
   }
   Profile prof;
   prof.id = p->id ? p->id : "";
