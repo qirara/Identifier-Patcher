@@ -60,9 +60,13 @@ jobs:
       # Enforce the TA's cast lints on the shipped target before building: capi's
       # KeyParameter conversion denies lossy integer casts (see #205), so a new
       # unguarded cast fails here rather than silently mis-encoding a tag.
+      # rust/build.sh reads NDK_HOME (the CMake build passes it too) and otherwise takes the NEWEST
+      # NDK under $ANDROID_HOME/ndk, which on the runner image is not the pinned one; a newer NDK's
+      # headers reject the unversioned target triple bindgen runs with. Pin it explicitly.
       - name: Lint the KeyMint TA (clippy)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
+          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/${{ env.NDK_VERSION }}
         run: |
           rustup component add clippy
           ./rust/build.sh clippy
