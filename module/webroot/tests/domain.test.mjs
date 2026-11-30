@@ -220,6 +220,45 @@ test("exactly one profile auto-including new apps is fine", () => {
   assert.equal(r.ok, true, JSON.stringify(r.errors));
 });
 
+// --- hardware mode wildcard '*' & keybox path safety ---------------------
+test("hardware mode accepts wildcard '*' in apps", () => {
+  const p = validProfile(["*"]);
+  p.mode = "hardware";
+  p.keybox = "";
+  const r = validateConfig(configWith({ hw: p }));
+  assert.equal(r.ok, true, JSON.stringify(r.errors));
+});
+
+test("patch and generation modes reject wildcard '*' in apps", () => {
+  for (const mode of ["patch", "generation"]) {
+    const p = validProfile(["*"]);
+    p.mode = mode;
+    p.keybox = "keybox.xml";
+    const r = validateConfig(configWith({ p }));
+    assert.equal(r.ok, false, `expected mode=${mode} to reject '*'`);
+    assert.ok(r.errors.some((e) => e.profile === "p" && e.field === "apps"));
+  }
+});
+
+test("wildcard '*' claimed by two hardware profiles is rejected", () => {
+  const a = validProfile(["*"]); a.mode = "hardware";
+  const b = validProfile(["*"]); b.mode = "hardware";
+  const r = validateConfig(configWith({ a, b }));
+  assert.equal(r.ok, false);
+  const dupErrs = r.errors.filter((e) => e.field === "apps" && /unique/i.test(e.msg));
+  assert.ok(dupErrs.some((e) => e.profile === "a"));
+  assert.ok(dupErrs.some((e) => e.profile === "b"));
+});
+
+test("keybox filename containing '..' is rejected", () => {
+  const p = validProfile();
+  p.mode = "patch";
+  p.keybox = "..keybox.xml";
+  const r = validateConfig(configWith({ p }));
+  assert.equal(r.ok, false);
+  assert.ok(r.errors.some((e) => e.field === "keybox"));
+});
+
 // --- regex whitelists ----------------------------------------------------
 const cases = [
   [PKG_RE, ["com.foo", "com.foo.bar", "a_b.c", "A9._"], ["", "com foo", "com;rm -rf", "com/foo", "com-foo"]],

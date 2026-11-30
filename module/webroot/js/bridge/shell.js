@@ -30,7 +30,7 @@ export function run(argv) {
 
 // Read a file's bytes as text. Absent file => empty string (cat writes nothing).
 export async function readFile(path) {
-  return (await run(["cat", path])).stdout;
+  return (await run(["cat", "--", path])).stdout;
 }
 
 // List the *.xml basenames in a directory (used for the keybox picker). The glob
@@ -60,8 +60,9 @@ export async function writeFileAtomic(path, text) {
   const marker = "TEESIM_EOF_" + rand; // underscores => impossible in base64
   const tmp = DIR + "/.write.tmp." + rand;
   const script =
-    "base64 -d > " + q(tmp) + " <<'" + marker + "' && " +
-    "mv -f " + q(tmp) + " " + q(path) + " && chmod 0644 " + q(path) + "\n" +
+    "(umask 077 && base64 -d > " + q(tmp) + " <<'" + marker + "' && " +
+    "chmod 0600 " + q(tmp) + " && mv -f -- " + q(tmp) + " " + q(path) + ") || " +
+    "{ rc=$?; rm -f -- " + q(tmp) + "; exit $rc; }\n" +
     b64 + "\n" + marker + "\n";
   const r = await exec(script);
   return r.errno === 0 ? { ok: true } : { ok: false, error: r.stderr || "write failed" };
@@ -70,14 +71,14 @@ export async function writeFileAtomic(path, text) {
 // Rename a file. Both paths are argv elements, so run() quotes them and mv only
 // ever sees two inert operands — a name can never become a flag or a command.
 export async function renameFile(from, to) {
-  const r = await run(["mv", from, to]);
+  const r = await run(["mv", "--", from, to]);
   return r.errno === 0 ? { ok: true } : { ok: false, error: r.stderr || "rename failed" };
 }
 
 // Remove a file. -f so a missing target is not an error; the path is a quoted
 // argv element, never interpolated.
 export async function deleteFile(path) {
-  const r = await run(["rm", "-f", path]);
+  const r = await run(["rm", "-f", "--", path]);
   return r.errno === 0 ? { ok: true } : { ok: false, error: r.stderr || "delete failed" };
 }
 

@@ -433,7 +433,7 @@ public:
      * @brief Assignment from raw int FD. Closes the current FD.
      */
     UniqueFd &operator=(Fd fd) {
-        if (fd_ >= 0) {
+        if (fd_ >= 0 && fd_ != fd) {
             close(fd_);
         }
         fd_ = fd;

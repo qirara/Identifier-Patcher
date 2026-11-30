@@ -105,7 +105,11 @@ bool ReadFull(int fd, void *p, size_t n) {
   uint8_t *b = static_cast<uint8_t *>(p);
   while (n > 0) {
     ssize_t r = read(fd, b, n);
-    if (r <= 0) return false;
+    if (r < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (r == 0) return false;
     b += r;
     n -= static_cast<size_t>(r);
   }
@@ -115,8 +119,12 @@ bool ReadFull(int fd, void *p, size_t n) {
 bool WriteFull(int fd, const void *p, size_t n) {
   const uint8_t *b = static_cast<const uint8_t *>(p);
   while (n > 0) {
-    ssize_t w = write(fd, b, n);
-    if (w <= 0) return false;
+    ssize_t w = send(fd, b, n, MSG_NOSIGNAL);
+    if (w < 0) {
+      if (errno == EINTR) continue;
+      return false;
+    }
+    if (w == 0) return false;
     b += w;
     n -= static_cast<size_t>(w);
   }
@@ -283,6 +291,7 @@ void ApplyConfig(const tjson::Value &msg, uint64_t &epoch, int &applied, int &to
       tp.uids = s.uids.data();
       tp.n_uids = static_cast<int>(s.uids.size());
       tp.uid_packages = s.uid_pkg_ptrs.data();
+      tp.wildcard = pj.get("wildcard") ? pj.get("wildcard")->as_bool(false) : false;
 
       if (teesim_cfg_add_profile(&tp)) ++applied;
     }
@@ -318,9 +327,15 @@ std::string BuildAck(uint64_t epoch, int applied, int total) {
 void HandleConnection(int fd) {
   // Auth: only root (the daemon) may push config.
   struct ucred cred{};
+  cred.uid = static_cast<uid_t>(-1);
   socklen_t clen = sizeof(cred);
-  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0 || cred.uid != 0) {
-    LOGE("HandleConnection: rejecting non-root peer uid=%d", cred.uid);
+  if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &clen) != 0) {
+    LOGE("HandleConnection: getsockopt(SO_PEERCRED) failed: %s", strerror(errno));
+    close(fd);
+    return;
+  }
+  if (cred.uid != 0) {
+    LOGE("HandleConnection: rejecting non-root peer uid=%u", static_cast<unsigned>(cred.uid));
     close(fd);
     return;
   }
@@ -401,7 +416,7 @@ void HandleConnection(int fd) {
 }
 
 void *ServerThread(void *) {
-  int srv = socket(AF_UNIX, SOCK_STREAM, 0);
+  int srv = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (srv < 0) {
     LOGE("ServerThread: socket() failed: %s", strerror(errno));
     return nullptr;
@@ -437,10 +452,10 @@ void *ServerThread(void *) {
   LOGI("ServerThread: listening on %s (hook=%s)", kSocketPath, teesim_hook_name());
 
   for (;;) {
-    int fd = accept(srv, nullptr, nullptr);
+    int fd = accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
     if (fd < 0) {
       if (errno == EINTR) continue;
-      LOGE("ServerThread: accept() failed: %s", strerror(errno));
+      LOGE("ServerThread: accept4() failed: %s", strerror(errno));
       break;
     }
     HandleConnection(fd);  // one connection at a time; the daemon is the sole client

@@ -13,6 +13,7 @@
 #include <android/binder_ibinder.h>  // AIBinder_getCallingUid / AIBinder_getCallingPid
 #include <unistd.h>                       // getuid / getpid
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdarg>
@@ -77,6 +78,9 @@ struct Profile {
   std::vector<std::string> uid_names;
   bool patch_mode = false;
   bool hardware_mode = false;
+  // Hardware mode only: the profile's apps[] holds "*", so it also takes every caller that no other
+  // profile claims by package or uid (isolated processes, system callers, apps installed later).
+  bool wildcard = false;
   std::vector<KeyParameter> id_params;
 
   // The TA that serves requests arriving at `level`. Software-level KeyMint is never wrapped, so any
@@ -92,7 +96,9 @@ std::vector<Profile> g_profiles;
 // Signalled by teesim_cfg_commit. Operations on one of our own key blobs wait on this rather than
 // failing while the daemon has not pushed a config yet; see WaitForDefaultTa.
 std::condition_variable g_cfg_cv;
-bool g_strongbox_ok = false;  // device can patch real StrongBox keys; else StrongBox forces generation
+// Device can patch real StrongBox keys; else StrongBox forces generation. Written by
+// teesim_cfg_commit under g_cfg_mu but read by generateKey without it, hence atomic.
+std::atomic<bool> g_strongbox_ok{false};
 // The device-wide MODULE_HASH to seed a freshly built TA with, so a generation-mode key carries the
 // tag keystore2 only sends once per boot (and never resends to a TA built afterwards). Preference:
 // the exact bytes keystore2 pushed via setAdditionalAttestationInfo, captured below; the daemon's own
@@ -179,8 +185,10 @@ struct ForwardGuard {
   ~ForwardGuard() { teesim_hook_set_forwarding(false); }
 };
 
-// The profile matched to this request by its ATTESTATION_APPLICATION_ID: the TA to serve it with and
-// whether that profile is in patch mode. `ta` is null when the request is not for any target app.
+// The profile matched to this request by its ATTESTATION_APPLICATION_ID (or caller uid). `matched`
+// says whether any profile claimed the request at all; `ta` is the TA to serve it with, which is null
+// for a hardware-mode profile (it never mints or signs anything, so it holds no TA) and for a request
+// no profile claimed.
 struct RequestTarget {
   TaPtr ta;
   bool patch_mode = false;
@@ -191,6 +199,36 @@ struct RequestTarget {
   std::vector<KeyParameter> id_params;
   bool matched = false;
 };
+
+// True if the DER AttestationApplicationId `aaid` names `pkg` as one of its packages.
+//
+// The blob is SEQUENCE { SET OF SEQUENCE { OCTET STRING package_name, INTEGER version }, SET OF
+// OCTET STRING signature_digest }, DER-encoded by keystore2, so every package name sits in an OCTET
+// STRING of its own. A hit therefore only counts when the bytes right before it are that OCTET
+// STRING's tag (0x04) and a DER length equal to the name's. A bare substring search — what this used
+// to be — let any package whose name merely CONTAINS a target's ("com.google.android.gmsx",
+// "evil.com.android.vending") be routed into the target's profile and, in a keybox profile, collect
+// attestations signed with that keybox.
+bool AppIdNamesPackage(const std::vector<uint8_t>& aaid, const std::string& pkg) {
+  const size_t n = pkg.size();
+  if (n == 0 || n > 0xffff || aaid.size() < n + 2) return false;
+  auto same = [](uint8_t a, char b) { return a == static_cast<uint8_t>(b); };
+  for (auto it = std::search(aaid.begin(), aaid.end(), pkg.begin(), pkg.end(), same);
+       it != aaid.end(); it = std::search(it + 1, aaid.end(), pkg.begin(), pkg.end(), same)) {
+    const size_t pos = static_cast<size_t>(it - aaid.begin());
+    if (n < 0x80) {
+      if (pos >= 2 && aaid[pos - 2] == 0x04 && aaid[pos - 1] == n) return true;
+    } else if (n < 0x100) {
+      if (pos >= 3 && aaid[pos - 3] == 0x04 && aaid[pos - 2] == 0x81 && aaid[pos - 1] == n)
+        return true;
+    } else {
+      if (pos >= 4 && aaid[pos - 4] == 0x04 && aaid[pos - 3] == 0x82 &&
+          aaid[pos - 2] == (n >> 8) && aaid[pos - 1] == (n & 0xff))
+        return true;
+    }
+  }
+  return false;
+}
 
 RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t caller_uid,
                                 SecurityLevel level) {
@@ -207,10 +245,9 @@ RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t c
     if (p.tag != Tag::ATTESTATION_APPLICATION_ID) continue;
     if (p.value.getTag() != KeyParameterValue::blob) continue;
     const auto& id = p.value.get<KeyParameterValue::blob>();
-    std::string hay(id.begin(), id.end());
     for (const auto& prof : g_profiles) {
       for (const auto& pkg : prof.packages) {
-        if (hay.find(pkg.name) == std::string::npos) continue;
+        if (!AppIdNamesPackage(id, pkg.name)) continue;
         if (caller_user >= 0 && pkg.user_id != caller_user) {
           // A seam, not an outcome: it fires per candidate package on every request that carries an
           // attestation application id, and says nothing a reader wants unless routing is the thing
@@ -236,28 +273,81 @@ RequestTarget ProfileForRequest(const std::vector<KeyParameter>& params, uid_t c
       }
     }
   }
+  // Catch-all: a hardware-mode profile whose apps[] holds "*" takes any caller that no explicit
+  // package or uid above claimed — an isolated process (GMS DroidGuard carries no app-id), a system
+  // caller, or an app installed after the last resolve. Explicit matches always win, since this
+  // runs only after both loops have missed.
+  for (const auto& prof : g_profiles) {
+    if (prof.hardware_mode && prof.wildcard) {
+      return {prof.TaFor(level), prof.patch_mode, prof.hardware_mode, prof.id, prof.id_params, true};
+    }
+  }
   return {};
 }
 
-// Override or insert ATTESTATION_ID_* parameters into `params` from `overrides`.
-void ApplyIdOverrides(std::vector<KeyParameter>& params, const std::vector<KeyParameter>& overrides) {
-  if (overrides.empty()) return;
-  std::set<Tag> existingTags;
-  for (auto& p : params) {
-    existingTags.insert(p.tag);
-    for (const auto& o : overrides) {
-      if (p.tag == o.tag) {
-        p.value = o.value;
-        break;
-      }
-    }
-  }
-  for (const auto& o : overrides) {
-    if (existingTags.find(o.tag) == existingTags.end()) {
-      params.push_back(o);
-    }
+// The ATTESTATION_ID_* tags a hardware-mode profile may rewrite.
+bool IsAttestationIdTag(Tag tag) {
+  switch (tag) {
+    case Tag::ATTESTATION_ID_BRAND:
+    case Tag::ATTESTATION_ID_DEVICE:
+    case Tag::ATTESTATION_ID_PRODUCT:
+    case Tag::ATTESTATION_ID_SERIAL:
+    case Tag::ATTESTATION_ID_IMEI:
+    case Tag::ATTESTATION_ID_SECOND_IMEI:
+    case Tag::ATTESTATION_ID_MEID:
+    case Tag::ATTESTATION_ID_MANUFACTURER:
+    case Tag::ATTESTATION_ID_MODEL:
+      return true;
+    default:
+      return false;
   }
 }
+
+bool HasTag(const std::vector<KeyParameter>& params, Tag tag) {
+  for (const auto& p : params) {
+    if (p.tag == tag) return true;
+  }
+  return false;
+}
+
+// Hardware mode: give every ATTESTATION_ID_* tag the request ALREADY carries the value the profile
+// configures for it, on a request that actually asks for attestation (it carries an
+// ATTESTATION_CHALLENGE). Returns how many tags changed value; 0 means the request is to be forwarded
+// exactly as it came.
+//
+// A tag is never added. keystore2 only puts ATTESTATION_ID_* into a request when the app asked for ID
+// attestation, and only after checking that the caller holds READ_PRIVILEGED_PHONE_STATE for the
+// unique ones (serial / IMEI / MEID). Inserting them down here would:
+//   * turn an ordinary key request — an AES key, a fingerprint-bound payment key, an attest key, a key
+//     with no challenge at all — into an ID-attestation request, which the real KeyMint rejects
+//     (CANNOT_ATTEST_IDS / INVALID_ARGUMENT), breaking the app's key generation outright; and
+//   * hand any targeted app the device's serial / IMEI inside its attestation certificate without it
+//     ever holding that permission.
+// A request with no challenge is never attested, so whatever it carries is left for the HAL to judge.
+size_t RewriteAttestationIds(std::vector<KeyParameter>& params,
+                             const std::vector<KeyParameter>& overrides) {
+  if (overrides.empty() || !HasTag(params, Tag::ATTESTATION_CHALLENGE)) return 0;
+  size_t changed = 0;
+  for (auto& p : params) {
+    if (!IsAttestationIdTag(p.tag)) continue;
+    for (const auto& o : overrides) {
+      if (o.tag != p.tag) continue;
+      const bool same = p.value.getTag() == KeyParameterValue::blob &&
+                        o.value.getTag() == KeyParameterValue::blob &&
+                        p.value.get<KeyParameterValue::blob>() == o.value.get<KeyParameterValue::blob>();
+      if (!same) {
+        p.value = o.value;
+        ++changed;
+      }
+      break;
+    }
+  }
+  return changed;
+}
+
+// Logged when the real KeyMint still refuses the ids after the rewrite: the profile's values are not
+// the ones the TEE was provisioned with at the factory.
+constexpr int32_t kCannotAttestIds = -66;  // ErrorCode::CANNOT_ATTEST_IDS
 
 // The log prefix naming the request a hooked call is serving: "[10316 com.snapchat.android r3c81] ",
 // or "[10316 r3c81] " when no configured package resolved to that uid. Stamped once per entry point;
@@ -353,7 +443,16 @@ TaPtr WaitForDefaultTa(SecurityLevel level) {
     LOGI("WaitForDefaultTa: config arrived while waiting; serving the operation");
   }
   gave_up = false;
-  return g_profiles.front().TaFor(level);
+  // Any keybox-backed profile's TA decrypts any of our blobs, so take the first one that has a TA at
+  // this level. A hardware-mode profile holds none (it never mints a key), so it can sit at the front
+  // of the list without leaving our existing keys with nothing to serve them.
+  for (const auto& p : g_profiles) {
+    const TaPtr& ta = p.TaFor(level);
+    if (ta) return ta;
+  }
+  LOGW("WaitForDefaultTa: no patch/generation profile is configured, so there is no keybox TA to "
+       "serve a key an earlier keybox profile minted");
+  return {};
 }
 
 // A snapshot of every configured profile's TA, for device-state transitions (earlyBootEnded /
@@ -997,7 +1096,7 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
            LevelName(level_), t.id.empty() ? "-" : t.id.c_str(), KeyShape(keyParams).c_str(),
            attestationKey.has_value(),
            t.hardware_mode ? "hardware" : (t.patch_mode ? "patch" : "generation"),
-           g_strongbox_ok, rkp_gate);
+           g_strongbox_ok.load(std::memory_order_acquire), rkp_gate);
       LOGI("generateKey: params=%s", ParamsDesc(keyParams).c_str());
     } else {
       LOGD("generateKey: level=%s, %s, caller_attest_key=%d, not a target, rkp_gate=%s",
@@ -1027,23 +1126,36 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       return NoRealHal(__func__);
     }
 
-    // Hardware mode (Zero-Keybox): forward directly to real HAL with rewritten ATTESTATION_ID_* parameters.
+    // Hardware mode (zero keybox): the real KeyMint generates and attests the key. The only change is
+    // to the ATTESTATION_ID_* values an attestation request already carries (see
+    // RewriteAttestationIds); everything else, the attest key keystore2 picked included, goes through
+    // exactly as it came.
     if (t.hardware_mode) {
       if (!real_) return NoRealHal(__func__);
-
-      std::vector<KeyParameter> rewrittenParams = keyParams;
-      ApplyIdOverrides(rewrittenParams, t.id_params);
-
-      LOGI("generateKey[hardware]: forwarding to real HAL with rewritten ATTESTATION_IDs for profile '%s' "
-           "(params: %zu -> %zu, overrides: %zu)",
-           t.id.c_str(), keyParams.size(), rewrittenParams.size(), t.id_params.size());
-
-      ForwardGuard g;
-      auto st = real_->generateKey(rewrittenParams, attestationKey, out);
-      if (!st.isOk()) {
-        LOGW("generateKey[hardware]: real HAL generateKey failed (%s)", StatusDesc(st).c_str());
+      std::vector<KeyParameter> rewritten = keyParams;
+      const size_t changed = RewriteAttestationIds(rewritten, t.id_params);
+      if (changed > 0) {
+        LOGI("generateKey[hardware]: rewrote %zu ATTESTATION_ID_* value(s) from profile '%s'; "
+             "params=%s",
+             changed, t.id.c_str(), ParamsDesc(rewritten).c_str());
       } else {
-        LOGI("generateKey[hardware]: emitted %zu-cert chain (pure hardware TEE backed) key=%s blob_len=%zu",
+        LOGD("generateKey[hardware]: nothing to rewrite (no attestation challenge, or no "
+             "ATTESTATION_ID_* tag that profile '%s' changes); forwarding untouched",
+             t.id.c_str());
+      }
+      ForwardGuard g;
+      auto st = real_->generateKey(changed > 0 ? rewritten : keyParams, attestationKey, out);
+      if (!st.isOk()) {
+        LOGW("generateKey[hardware]: FAILED in the real HAL: %s", StatusDesc(st).c_str());
+        if (st.getExceptionCode() == EX_SERVICE_SPECIFIC &&
+            st.getServiceSpecificError() == kCannotAttestIds) {
+          LOGW("generateKey[hardware]: the TEE refused the attestation ids; profile '%s' must carry "
+               "the values it was provisioned with at the factory (the original firmware's "
+               "ro.product.*_for_attestation)",
+               t.id.c_str());
+        }
+      } else {
+        LOGI("generateKey[hardware]: real HAL emitted a %zu-cert chain key=%s blob_len=%zu",
              out->certificateChain.size(), BlobTag(out->keyBlob).c_str(), out->keyBlob.size());
       }
       return st;
@@ -1062,6 +1174,10 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return NoRealHal(__func__);
     }
+    // Past here every path mints or re-signs in the TA. A keybox profile always has one (add_profile
+    // fails otherwise), but a leftover key minted by an earlier keybox config can route here under an
+    // all-hardware config that holds no TA — fail cleanly rather than dereference a null one.
+    if (!t.ta) return NoTa(__func__);
     // Creating an ATTESTATION KEY (ATTEST_KEY purpose) always mints it in the TA (ours). Unless the
     // caller named one of our keys as its attest key (the "ours" case just below), we ignore any
     // injected attest key and self-attest the new key under the keybox. This MUST come before the
@@ -1117,7 +1233,8 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
     }
     // No attest key. Patch mode re-roots the real hardware leaf under the keybox; a StrongBox that cannot
     // attest (g_strongbox_ok=false), or no real HAL, generates instead.
-    if (t.patch_mode && real_ && (level_ != SecurityLevel::STRONGBOX || g_strongbox_ok)) {
+    if (t.patch_mode && real_ &&
+        (level_ != SecurityLevel::STRONGBOX || g_strongbox_ok.load(std::memory_order_acquire))) {
       return PatchAttest(t.ta.get(), keyParams, out);
     }
     return Simulate(t.ta.get(), keyParams, attestationKey, out);
@@ -1157,11 +1274,19 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
     }
     if (t.hardware_mode) {
       if (!real_) return NoRealHal(__func__);
-      std::vector<KeyParameter> rewrittenParams = keyParams;
-      ApplyIdOverrides(rewrittenParams, t.id_params);
-      LOGI("importKey[hardware]: forwarding to real HAL with rewritten ATTESTATION_IDs");
+      // Same rule as generateKey: only the ids an attestation request already carries change.
+      std::vector<KeyParameter> rewritten = keyParams;
+      const size_t changed = RewriteAttestationIds(rewritten, t.id_params);
+      if (changed > 0) {
+        LOGI("importKey[hardware]: rewrote %zu ATTESTATION_ID_* value(s) from profile '%s'",
+             changed, t.id.c_str());
+      }
       ForwardGuard g;
-      return real_->importKey(rewrittenParams, keyFormat, keyData, attestationKey, out);
+      auto st = real_->importKey(changed > 0 ? rewritten : keyParams, keyFormat, keyData,
+                                 attestationKey, out);
+      if (!st.isOk())
+        LOGW("importKey[hardware]: FAILED in the real HAL: %s", StatusDesc(st).c_str());
+      return st;
     }
     // As in generateKey, a symmetric key is forwarded rather than simulated.
     if (!IsAsymmetricKeyRequest(keyParams)) {
@@ -1187,6 +1312,9 @@ class TeesimKeyMintDevice : public BnKeyMintDevice {
       }
       return NoRealHal(__func__);
     }
+    // Every path from here imports into the TA; guard a null one (a keybox key surviving into an
+    // all-hardware config) rather than dereference it.
+    if (!ta) return NoTa(__func__);
     auto km = ToKmVec(keyParams);
     auto ak = MakeAttestKey(attestationKey);
     TsCreationResult* res = nullptr;
@@ -1669,6 +1797,9 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   prof.ta_strongbox = WrapTa(ta_sb);
   prof.patch_mode = p->mode && std::string(p->mode) == "patch";
   prof.hardware_mode = is_hardware;
+  // "*" is a hardware-mode-only catch-all; the daemon sends it both as the wildcard flag and (for an
+  // older daemon) possibly as a "*" package entry handled in the loop below.
+  prof.wildcard = is_hardware && p->wildcard;
 
   if (p->ids) {
     auto addId = [&](Tag tag, const uint8_t* data, size_t len) {
@@ -1689,6 +1820,12 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
     addId(Tag::ATTESTATION_ID_MANUFACTURER, p->ids->manufacturer, p->ids->manufacturer_len);
     addId(Tag::ATTESTATION_ID_MODEL, p->ids->model, p->ids->model_len);
   }
+  if (is_hardware && prof.id_params.empty()) {
+    LOGW("teesim_cfg_add_profile: hardware-mode profile '%s' sets no identity field (brand, device, "
+         "product, manufacturer, model, ...), so it has nothing to rewrite and forwards every request "
+         "untouched",
+         prof.id.c_str());
+  }
 
   if (!is_hardware) {
     std::vector<uint8_t> seed;
@@ -1701,6 +1838,12 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
   }
   for (int i = 0; i < p->n_packages && p->packages; ++i) {
     if (!p->packages[i]) continue;
+    if (std::strcmp(p->packages[i], "*") == 0) {
+      // A "*" entry is the catch-all, not a package name to match literally; honour it only in
+      // hardware mode and never add it to packages[].
+      if (is_hardware) prof.wildcard = true;
+      continue;
+    }
     // No package_users[] at all means an older daemon that only ever targeted the primary user.
     prof.packages.push_back({p->packages[i], p->package_users ? p->package_users[i] : 0});
   }
@@ -1712,10 +1855,10 @@ extern "C" bool teesim_cfg_add_profile(const TsProfile* p) {
     prof.uid_names.emplace_back(name);
   }
   LOGI("teesim_cfg_add_profile: staged profile '%s' (mode=%s, security_level=%s, %zu package(s), "
-       "%zu uid(s), %zu id_params)",
+       "%zu uid(s), %zu id_params, wildcard=%d)",
        prof.id.c_str(), prof.hardware_mode ? "hardware" : (prof.patch_mode ? "patch" : "generation"),
        LevelName(static_cast<SecurityLevel>(p->security_level)),
-       prof.packages.size(), prof.uids.size(), prof.id_params.size());
+       prof.packages.size(), prof.uids.size(), prof.id_params.size(), prof.wildcard);
   for (const auto& pkg : prof.packages)
     LOGD("teesim_cfg_add_profile:   package '%s' in user %d", pkg.name.c_str(), pkg.user_id);
   g_staging.push_back(std::move(prof));
@@ -1728,7 +1871,7 @@ extern "C" int teesim_cfg_commit(uint64_t /*epoch*/, char* /*err*/, size_t /*err
     std::lock_guard<std::mutex> lk(g_cfg_mu);
     g_profiles = std::move(g_staging);
     g_staging.clear();
-    g_strongbox_ok = g_stage_strongbox_ok;
+    g_strongbox_ok.store(g_stage_strongbox_ok, std::memory_order_release);
     n = static_cast<int>(g_profiles.size());
   }
   // Release anything parked in WaitForDefaultTa now that there is a TA to serve it.
@@ -1736,18 +1879,28 @@ extern "C" int teesim_cfg_commit(uint64_t /*epoch*/, char* /*err*/, size_t /*err
   return n;
 }
 
-// True if `uid` belongs to a live target profile. The transact hook uses this to scope the RKP
-// denial to our apps: when a target app's generateKey resolves a remote-provisioned attest key, we
-// fail that lookup so keystore2 appends no real-hardware chain and our forced generation stays clean.
-extern "C" bool teesim_is_target_uid(int32_t uid) {
-  if (uid < 0) return false;
+// How the RKP gate in the transact hook treats `uid` (TS_RKP_*, keymint_hook.h). The gate scopes the RKP
+// denial to apps whose keys our TA mints or re-signs: when such an app's generateKey resolves a
+// remote-provisioned attest key, we fail that lookup so keystore2 appends no real-hardware chain and
+// our forced generation stays clean.
+//
+// A hardware-mode profile is reported apart and must NOT be denied: its keys are generated and
+// attested by the real KeyMint, so a denial would only swap the device's remotely provisioned
+// attestation key for its factory batch key (or fail the key on an rkp-only level) — changing the
+// real attestation, which is exactly what hardware mode promises not to do.
+extern "C" int teesim_rkp_target_kind(int32_t uid) {
+  if (uid < 0) return TS_RKP_NOT_TARGET;
   std::lock_guard<std::mutex> lk(g_cfg_mu);
+  bool hw_wildcard = false;
   for (const auto& prof : g_profiles) {
+    if (prof.hardware_mode && prof.wildcard) hw_wildcard = true;
     for (int32_t u : prof.uids) {
-      if (u == uid) return true;
+      if (u == uid) return prof.hardware_mode ? TS_RKP_HARDWARE_TARGET : TS_RKP_KEYBOX_TARGET;
     }
   }
-  return false;
+  // Not explicitly claimed: a hardware "*" catch-all still covers it, and its keys are attested by
+  // the real KeyMint, so RKP must be allowed (never denied). Without a catch-all it is not a target.
+  return hw_wildcard ? TS_RKP_HARDWARE_TARGET : TS_RKP_NOT_TARGET;
 }
 
 extern "C" bool teesim_cfg_resign(const char* profile_id, const uint8_t* leaf, size_t leaf_len,

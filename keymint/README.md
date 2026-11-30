@@ -161,9 +161,10 @@ it is also ours — as does StrongBox:
   Google-rooted chain — which the app can read straight off the `generateKey` reply, too late for
   any later fix. The hook fails keystore2's own outbound `IRemoteProvisioning.getRegistration`
   transact for a target uid, so on a hybrid device keystore2 falls back to *no* attest key and
-  appends nothing, leaving the TA's keybox-rooted chain intact. It is scoped to target uids
-  (`teesim_is_target_uid`, and the resolution runs on the app's binder thread so `getCallingUid`
-  is the app's) and gated *per security level*: the request's `getRegistration` names its component
+  appends nothing, leaving the TA's keybox-rooted chain intact. It is scoped to the uids of
+  patch/generation profiles (`teesim_rkp_target_kind`, and the resolution runs on the app's binder
+  thread so `getCallingUid` is the app's) — a hardware-mode profile's apps are never denied, since
+  the real KeyMint attests their keys — and gated *per security level*: the request's `getRegistration` names its component
   (`GetRegIsStrongBox` reads the `irpcName` arg, which keystore2 builds interface-qualified —
   `android.hardware.security.keymint.IRemotelyProvisionedComponent/strongbox` — so only the instance
   past the last `/` is compared), so we consult `remote_provisioning.strongbox.rkp_only`
@@ -231,7 +232,7 @@ not the forwarding guard.
 - [`keymint_router.cpp`](keymint_router.cpp) — `TeesimKeyMintDevice` / `TeesimKeyMintOperation`, the
   patch/generation/forward logic (`PatchAttest`, `Simulate`, `IsAttestKeyRequest`), the
   parcel↔TA translation, per-profile routing (`ProfileForRequest`, by app id then caller uid,
-  carrying each profile's mode), `teesim_is_target_uid` for the RKP denial, and the
+  carrying each profile's mode), `teesim_rkp_target_kind` for the RKP denial, and the
   config-staging C entry points (`teesim_cfg_begin`, `teesim_cfg_add_profile`,
   `teesim_cfg_commit`) that build a new profile set and swap it in atomically, plus
   `teesim_router_new_device`.

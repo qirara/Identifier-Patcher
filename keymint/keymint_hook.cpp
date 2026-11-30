@@ -34,8 +34,7 @@ using aidl::android::hardware::security::keymint::IKeyMintDevice;
 
 // Implemented in keymint_router.cpp.
 extern "C" AIBinder* teesim_router_new_device(int32_t security_level, AIBinder* real_binder);
-// True if the calling uid belongs to a live target profile (keymint_router.cpp).
-extern "C" bool teesim_is_target_uid(int32_t uid);
+// teesim_rkp_target_kind (also the router's) is declared in keymint_hook.h, shared with its definition.
 
 namespace {
 
@@ -262,7 +261,8 @@ binder_status_t Redirect(AIBinder* local, transaction_code_t code, AParcel** in,
 binder_status_t HookedTransact(AIBinder* binder, transaction_code_t code, AParcel** in,
                                AParcel** out, binder_flags_t flags) {
   if (!tls_forwarding && in && *in) {
-    // Deny a target app's remote-provisioning lookup so keystore2 attaches no real attest key. The
+    // Deny a keybox-backed (patch/generation) target app's remote-provisioning lookup so keystore2
+    // attaches no real attest key; a hardware-mode target is let through (see teesim_rkp_target_kind). The
     // RKP resolution runs on this same binder thread (a current-thread tokio runtime block_on), while
     // keystore2 is still serving the app's generateKey, so getCallingUid is the app's uid. The gate is
     // per security level: keystore2 reads .tee.rkp_only for a TE request and .strongbox.rkp_only for a
@@ -278,7 +278,16 @@ binder_status_t HookedTransact(AIBinder* binder, transaction_code_t code, AParce
       LogContext lc_(rkp_ctx);
       tls_rkp_uid = uid;
       tls_rkp_at_ms = NowMonoMs();
-      if (!teesim_is_target_uid(uid)) {
+      const int kind = teesim_rkp_target_kind(uid);
+      if (kind == TS_RKP_HARDWARE_TARGET) {
+        // A hardware-mode target: the real KeyMint generates and attests its key, so the lookup goes
+        // through untouched and the leaf is signed by whatever attest key keystore2 would use for any
+        // other app.
+        tls_rkp_verdict = "allowed-hardware-mode";
+        LOGD("HookedTransact: RKP allowing IRemoteProvisioning transact code=%u for uid=%d "
+             "(hardware-mode target: the real attestation is left alone)",
+             code, uid);
+      } else if (kind != TS_RKP_KEYBOX_TARGET) {
         // Not a target *at this instant*: either the app really is out of scope, or the scope is
         // stale (a reinstall gave it a new uid and no re-resolve has run yet), or the lookup did not
         // arrive on the app's binder thread and this uid is not the app's at all. All three end the

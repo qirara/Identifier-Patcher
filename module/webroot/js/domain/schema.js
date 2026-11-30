@@ -26,6 +26,7 @@ export const PKG_USER_RE = /^[A-Za-z0-9_.]+@\d+$/;
 // is valid when it is a package name, a package@user name, OR a uid token; APP_ENTRY_RE is that
 // union and is the per-item check the schema/validator use in place of the package-only PKG_RE.
 export const UID_RE = /^uid:\d+$/;
+export const WILDCARD_ENTRY = "*";
 export const APP_ENTRY_RE = /^([A-Za-z0-9_.]+(@\d+)?|uid:\d+)$/;
 
 // The package half and the user half of an apps[] entry. A bare package name is user 0, which is
@@ -85,8 +86,11 @@ export const FIELDS = [
     type: "select", options: ["hardware", "patch", "generation"], required: true, default: "hardware",
     re: MODE_RE,
     help:
-      "hardware: Zero-Keybox mode. Uses the device's real hardware TEE to generate and attest keys with custom ATTESTATION_ID_* parameters. " +
-      "patch: Keep hardware key and re-sign leaf with keybox. generation: Mint whole key in software TA.",
+      "hardware: zero keybox. The real TEE generates and attests every key; when an app asks for " +
+      "device-ID attestation, the ATTESTATION_ID_* values the system sends are replaced with the " +
+      "identity fields below (only ids the request already carries; a blank field leaves that id as " +
+      "sent). patch: keep the hardware key and re-sign its leaf with the keybox. generation: mint " +
+      "the whole key in the software TA.",
   },
   // --- patch & OS levels (folded away in the editor to keep it concise). Empty means
   //     "use the harvested value" — so these are optional, not required. ---

@@ -15,6 +15,16 @@ for ts in /data/adb/modules/tricky_store /data/adb/modules_update/tricky_store; 
   fi
 done
 
+# The earlier Java build of Identifier-Patcher (module id identifier_patcher) injects its own
+# interceptor into the same keystore2 process; two of them in one keystore would both rewrite every
+# key request. Disable it the same way (kept, not deleted, so removing us lets the user go back).
+for ip in /data/adb/modules/identifier_patcher /data/adb/modules_update/identifier_patcher; do
+  if [ -d "$ip" ] && [ ! -f "$ip/disable" ]; then
+    ui_print "- Disabling the older Identifier-Patcher build (it hooks the same keystore path)"
+    touch "$ip/disable"
+  fi
+done
+
 # Seed the configuration on first install without clobbering existing files.
 mkdir -p /data/adb/teesim
 # Adopt a keybox the user already set up for TrickyStore when we have none of our own.
@@ -24,6 +34,27 @@ if [ ! -f /data/adb/teesim/keybox.xml ] && [ -f /data/adb/tricky_store/keybox.xm
 fi
 if [ ! -f /data/adb/teesim/config.json ]; then
   cp "$MODPATH/config.default.json" /data/adb/teesim/config.json
+  # Upgrading from the older Java build: carry its ATTESTATION_ID_* values into the seeded hardware
+  # profile, so the device keeps attesting the right ids without retyping them. Blank stays blank
+  # (= leave that id as the system sends it). Only a value made of characters an id can hold is
+  # copied, so nothing in a hand-edited file can break the JSON or the sed below.
+  OLD_IDS=/data/adb/identifier_patcher/attestation_ids.txt
+  if [ -f "$OLD_IDS" ]; then
+    for pair in BRAND:brand DEVICE:device PRODUCT:product MANUFACTURER:manufacturer \
+        MODEL:model SERIAL:serial IMEI:imei MEID:meid SECOND_IMEI:imei2; do
+      tag=${pair%%:*}
+      key=${pair#*:}
+      val=$(sed -n "s/^[[:space:]]*ATTESTATION_ID_${tag}[[:space:]]*=//p" "$OLD_IDS" | tail -n 1 \
+        | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      [ -n "$val" ] || continue
+      if printf '%s' "$val" | grep -qx '[A-Za-z0-9._+ -]\{1,64\}'; then
+        sed -i "s|\"$key\": \"\"|\"$key\": \"$val\"|" /data/adb/teesim/config.json
+        ui_print "- Carried $key over from the older Identifier-Patcher"
+      else
+        ui_print "- Not carrying $key over from the older Identifier-Patcher (unexpected characters)"
+      fi
+    done
+  fi
 fi
 
 # Ship only the ABI this device runs; the other ABI's native libraries are dead weight here.

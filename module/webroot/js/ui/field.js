@@ -26,7 +26,7 @@
 // case below.
 
 import { el } from "./dom.js";
-import { UID_RE, splitEntry } from "../domain/schema.js";
+import { UID_RE, WILDCARD_ENTRY, splitEntry } from "../domain/schema.js";
 
 export function renderField(descriptor, value, onChange, context = {}) {
   switch (descriptor.type) {
@@ -135,26 +135,27 @@ function keyboxWidget(d, value, onChange, ctx) {
 
 function applistWidget(d, value, ctx) {
   const apps = Array.isArray(value) ? value : [];
+  const validEntry = (v) => (ctx.mode === "hardware" && v === WILDCARD_ENTRY) || d.re.test(v);
   const chips = el("div", { class: "applist" }, apps.length
     ? apps.map((pkg) => el("span", { class: "chip removable" }, [
-        el("span", { class: "chip-text", text: pkg }),
+        el("span", { class: "chip-text", text: pkg === WILDCARD_ENTRY ? "All apps (*)" : pkg }),
         el("button", { type: "button", class: "chip-x", "aria-label": "Remove " + pkg, text: "✕",
           onclick: () => ctx.removeApp(pkg) }),
       ]))
     : [el("span", { class: "muted small", text: "No apps yet." })]);
 
   const input = el("input", {
-    id: ctx.id, class: "input", type: "text", placeholder: "com.example.app",
+    id: ctx.id, class: "input", type: "text", placeholder: ctx.mode === "hardware" ? "com.example.app or *" : "com.example.app",
     autocapitalize: "off", autocorrect: "off", spellcheck: "false",
   });
   const submit = () => {
     const v = input.value.trim();
     if (!v) return;
-    if (!d.re.test(v)) { input.classList.add("invalid"); return; }
+    if (!validEntry(v)) { input.classList.add("invalid"); return; }
     ctx.addApp(v);
     input.value = "";
   };
-  input.addEventListener("input", () => input.classList.toggle("invalid", input.value.trim() !== "" && !d.re.test(input.value.trim())));
+  input.addEventListener("input", () => input.classList.toggle("invalid", input.value.trim() !== "" && !validEntry(input.value.trim())));
   input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); submit(); } });
   const add = el("button", { type: "button", class: "btn", text: "Add", onclick: submit });
 
@@ -213,8 +214,12 @@ function scopeWidget(d, value, ctx) {
   // auto-includes. Add the daemon's auto count beside it — otherwise this face says "2 apps" for a
   // profile being attested for eleven.
   const autoCount = Number(ctx.autoCount) || 0;
-  const countText = (apps.length ? apps.length + (apps.length === 1 ? " app" : " apps") : "No apps") +
-    (autoCount ? " · " + autoCount + " auto" : "");
+  const hasWildcard = apps.includes(WILDCARD_ENTRY);
+  const explicitCount = hasWildcard ? apps.length - 1 : apps.length;
+  const baseText = hasWildcard
+    ? (explicitCount ? "All apps (*) + " + explicitCount : "All apps (*)")
+    : (apps.length ? apps.length + (apps.length === 1 ? " app" : " apps") : "No apps");
+  const countText = baseText + (autoCount ? " · " + autoCount + " auto" : "");
   const header = el("div", { class: "scope-field-head" }, [
     el("span", { class: "scope-field-count", text: countText }),
     el("button", { id: ctx.id, type: "button", class: "btn primary small", text: "Configure scope →", onclick: () => ctx.openScope && ctx.openScope() }),
@@ -225,18 +230,20 @@ function scopeWidget(d, value, ctx) {
   if (apps.length) {
     const shown = apps.slice(0, SCOPE_PREVIEW_MAX);
     const chips = shown.map((entry) => {
-      const isUid = UID_RE.test(entry);
-      const missing = !isUid && installedSet && !installedSet.has(entry);
-      const label = isUid ? entry : ((labelMap && labelMap.get && labelMap.get(entry)) || entry);
+      const isWildcard = entry === WILDCARD_ENTRY;
+      const isUid = !isWildcard && UID_RE.test(entry);
+      const missing = !isWildcard && !isUid && installedSet && !installedSet.has(entry);
+      const label = isWildcard ? "All apps (*)" : isUid ? entry : ((labelMap && labelMap.get && labelMap.get(entry)) || entry);
       // Two users' copies of one app share a label, so the user rides along on the chip — without
       // it a work-profile pick and the primary user's are the same word twice.
-      const userId = isUid ? 0 : splitEntry(entry).userId;
+      const userId = (isWildcard || isUid) ? 0 : splitEntry(entry).userId;
       return el("span", {
-        class: "chip scope-chip" + (isUid ? " advanced" : "") + (missing ? " warn" : ""),
-        title: isUid ? "Advanced: targets caller uid " + entry.slice(4)
-          : missing ? entry + " is not installed (a name-match applies if it installs later)" : entry,
+        class: "chip scope-chip" + ((isWildcard || isUid) ? " advanced" : "") + (missing ? " warn" : ""),
+        title: isWildcard ? "Catch-all (hardware mode): matches every caller not claimed by another profile"
+          : isUid ? "Advanced: targets caller uid " + entry.slice(4)
+            : missing ? entry + " is not installed (a name-match applies if it installs later)" : entry,
       }, [
-        (isUid || missing) ? el("span", { class: "scope-chip-dot", "aria-hidden": "true" }) : null,
+        (isWildcard || isUid || missing) ? el("span", { class: "scope-chip-dot", "aria-hidden": "true" }) : null,
         el("span", { class: "chip-text" + (isUid ? " mono" : ""), text: label }),
         userId ? el("span", { class: "chip-sub", text: "user " + userId }) : null,
       ]);

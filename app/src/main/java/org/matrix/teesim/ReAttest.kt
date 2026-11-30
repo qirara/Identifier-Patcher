@@ -33,9 +33,12 @@ object ReAttest {
      * new pid.
      */
     fun purgeTargetAttestKeys(config: ConfigStore.Config): Boolean {
-        // Every effective target uid across the config (resolved packages + raw uid:N +
-        // auto-include), computed and logged once by Scope.
-        val uids = Scope.allTargetUids(config)
+        // Every effective target uid of a keybox-backed profile (resolved packages + raw uid:N +
+        // auto-include), computed once by Scope. A hardware-mode profile's apps are left out:
+        // their attest keys are real hardware keys the module never needs to hold, and deleting
+        // them would destroy the apps' keys (and restart keystore2) on every daemon start for
+        // nothing.
+        val uids = keyboxUidToProfile(config).keys
         if (uids.isEmpty()) return false
         // deleteTargetAttestKeys removes each key as its owning app first (which evicts keystore2's
         // cache);
@@ -82,8 +85,9 @@ object ReAttest {
     fun run(config: ConfigStore.Config) {
         // uid -> the profile whose keybox should sign that app's keys (one profile per package),
         // resolved and logged centrally by Scope so raw uid:N tokens and auto-include are covered
-        // too.
-        val uidToProfile = Scope.uidToProfile(config)
+        // too. Hardware-mode profiles have no keybox to re-root anything under, so their apps are
+        // not even read from the keystore database.
+        val uidToProfile = keyboxUidToProfile(config)
         if (uidToProfile.isEmpty()) return
 
         val keys = KeystoreDb.attestedKeys(uidToProfile.keys)
@@ -93,11 +97,9 @@ object ReAttest {
         if (keys.isEmpty()) return
 
         var done = 0
-        val profileById = config.profiles.associateBy { it.id }
         val dbFallback = ArrayList<KeystoreDb.CertUpdate>()
         for (key in keys) {
             val profileId = uidToProfile[key.uid] ?: continue
-            if (profileById[profileId]?.mode == "hardware") continue
             val chain =
                 Control.resign(profileId, key.leaf)
                     ?: run {
@@ -133,6 +135,18 @@ object ReAttest {
         SystemLogger.info(
             "ReAttest: re-rooted $done of ${keys.size} pre-existing target key(s) to the keybox"
         )
+    }
+
+    /**
+     * uid -> owning profile id, restricted to the profiles whose keys our TA signs (patch and
+     * generation). Hardware mode keeps every key on the real hardware with its real attestation, so
+     * its apps are never purged or re-rooted.
+     */
+    private fun keyboxUidToProfile(config: ConfigStore.Config): Map<Int, String> {
+        val keyboxProfiles =
+            config.profiles.filter { it.mode != "hardware" }.mapTo(HashSet()) { it.id }
+        if (keyboxProfiles.isEmpty()) return emptyMap()
+        return Scope.uidToProfile(config).filterValues { it in keyboxProfiles }
     }
 
     /**

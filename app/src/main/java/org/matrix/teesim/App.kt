@@ -347,11 +347,10 @@ object App {
     private fun resolveAndPush(): Int {
         // Re-layer the user's overrides.json over the frozen capture — an override edit trips the
         // same DATA_DIR watcher that calls us, so this is where a changed override becomes live.
-        // Refresh the record the WebUI reads, and reflect any boot key/hash override into
-        // ro.boot.vbmeta.*.
+        // Refresh the record the WebUI reads, and (for a keybox-backed config, below) reflect any
+        // boot key/hash override into ro.boot.vbmeta.*.
         harvest = Harvester.applyUserOverrides(capturedBase, OverrideStore.load())
         KeyAdmin.updateHarvest(harvest)
-        applyBootProps(harvest)
         try {
             lastGoodConfig = ConfigStore.load()
         } catch (e: ConfigStore.ConfigException) {
@@ -359,6 +358,12 @@ object App {
         } catch (e: Exception) {
             SystemLogger.error("App: config.json read failed; keeping last-good", e)
         }
+        // Only a keybox-backed (patch/generation) profile presents OUR boot key/hash, so only then
+        // must ro.boot.vbmeta.* agree with it. A hardware-mode profile's keys are attested by the
+        // real TEE with the device's real root of trust; forcing the properties to an override
+        // there would only make them disagree with that attestation — and resetprop an ro.boot.*
+        // property for nothing.
+        if (lastGoodConfig?.profiles?.any { it.mode != "hardware" } == true) applyBootProps(harvest)
         val cfg =
             lastGoodConfig
                 ?: run {

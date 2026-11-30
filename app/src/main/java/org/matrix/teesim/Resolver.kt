@@ -111,7 +111,12 @@ object Resolver {
         val o = JSONObject()
         o.put("id", p.id)
 
-        val keyboxFile = if (p.keybox.isNotBlank()) File(Const.DATA_DIR, p.keybox) else null
+        // A hardware-mode profile builds no TA and signs nothing, so its keybox (if one is even
+        // named) is never shipped into keystore2: there is no reason to put private key material in
+        // that process for a profile that cannot use it.
+        val keyboxFile =
+            if (p.mode != "hardware" && p.keybox.isNotBlank()) File(Const.DATA_DIR, p.keybox)
+            else null
         if (keyboxFile != null && keyboxFile.isFile) {
             val keyboxBytes = keyboxFile.readBytes()
             o.put("keyboxB64", b64.encodeToString(keyboxBytes))
@@ -119,8 +124,8 @@ object Resolver {
             o.put("keyboxB64", "")
         }
 
-        // Operation mode: "hardware" (zero-keybox hardware TEE ID override), "patch" re-signs the real
-        // hardware attestation with keybox, "generation" mints whole key in software TA.
+        // Operation mode: "hardware" (zero-keybox hardware TEE ID override), "patch" re-signs the
+        // real hardware attestation with keybox, "generation" mints whole key in software TA.
         o.put("mode", p.mode)
 
         // Security level is not a profile choice: it is the device's real harvested level, except
@@ -135,12 +140,11 @@ object Resolver {
             ),
         )
 
-        // osVersion: system_property -> the harvested device value, omitted when absent;
-        // else the parsed literal, omitted when it can't be parsed. A missing osVersion is reported
-        // as "not set" rather than a synthesized default.
+        // osVersion: empty / harvested -> the harvested device value, omitted when absent;
+        // system_property -> live build property; else parsed literal.
         val osVersion =
             when {
-                p.osVersion.isBlank() -> harvest.osVersion
+                p.osVersion.isBlank() || p.osVersion.equals("harvested", true) -> harvest.osVersion
                 p.osVersion.equals("system_property", true) -> DeviceProps.propOsVersion()
                 else -> DeviceProps.parseOsVersion(p.osVersion)
             }
@@ -207,6 +211,7 @@ object Resolver {
         }
         o.put("uids", uids)
         o.put("uidPackages", uidPackages)
+        o.put("wildcard", scope.wildcard && p.mode == "hardware")
         return o
     }
 
